@@ -15,15 +15,12 @@ security audit of your own code.
 
 **Do not open a public issue for a security vulnerability.**
 
-Report it privately. If this repository's GitHub private
-vulnerability reporting form is enabled (Security tab → Report a
-vulnerability), use it. Otherwise use the private contact below.
-
-> Private security contact: **TODO(owner)** — placeholder. The
-> owner must replace this line with a monitored private contact
-> route before the first public release; until then no private
-> contact route is claimed to exist, and that gap is a release
-> blocker, not a reason to disclose publicly.
+Report it privately through this repository's GitHub private
+vulnerability reporting form (Security tab → Report a
+vulnerability) or, if that form is unavailable, through the
+[Bloodstack umbrella security policy](https://github.com/0xLulzSec/bloodstack/blob/main/SECURITY.md)
+private route. Do not disclose publicly while waiting for a
+private route to answer.
 
 A useful report includes:
 
@@ -79,6 +76,21 @@ Targets for an independently maintained project, not an SLA:
 - External services / data leaving the machine: none of its own — fetch, KV, and secret access happen only through host gated calls the caller implements
 
 Anything beyond this declared surface is a defect; report it as above.
+
+## Secret redaction limits
+
+Redaction of known secret values from logs, response body, and
+headers (including detection of casing, reversed, rot13, hex,
+percent-encoded, base64, fragmented, and separator-drip forms)
+is defense in depth against accidental echo. It cannot stop a
+handler that legitimately read a secret through `secret_get`
+and deliberately exfiltrates it with an arbitrary encoding, a
+cipher, or one character per response. The `Secret` grant is
+therefore a trust decision: grant it only to handlers trusted
+with the raw value, scope it to the exact secret names needed,
+and prefer host-side use of secrets (signing, upstream auth)
+over returning them to handler code where the deployment
+allows.
 
 ## Supply chain
 

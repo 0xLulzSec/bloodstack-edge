@@ -92,9 +92,16 @@ while building this package.
   free) and are not counted as denials. Scope defaults to
   deny-all (`Scope.none`): fetch hosts, secret names, and KV key
   prefixes are opted in per isolate; `Scope.unrestricted` is the
-  explicit escape hatch. Known secret values are redacted from
-  logs, response body, and response headers; log lines are
-  escaped to one printable line.
+  explicit escape hatch. KV prefixes match on a segment
+  boundary (`tenant-a` never reaches `tenant-a2`). Known secret
+  values are redacted from logs, response body, and response
+  headers, and recognisable transforms/fragments of a secret
+  (casing, reversed, rot13, hex, percent-encoding, base64,
+  8-byte windows, separator drip) fail closed — defense in
+  depth against accidental or naive echo, not a guarantee
+  against a trusted handler deliberately encoding a secret it
+  legitimately read; log lines are escaped to one printable
+  line and capped as stored, after escaping.
 - `Limits` — method/path/header/body framing refused before the
   handler runs (400/405/413, without warming the isolate), invalid
   or oversized responses replaced after it returns (502), op
@@ -106,9 +113,11 @@ while building this package.
   invalid framing and a handler 5xx, while returning exactly at
   the deadline still commits. Hard CPU preemption is a host
   concern (fuel or epoch interruption in the wasm runtime); the
-  op budget is the cooperative layer. A handler that never
-  observes time can still run long in this model; only the host
-  can stop it.
+  op budget is the cooperative layer. `dispatch_clock` reads
+  the host clock again after the handler returns, so a handler
+  that never observes time still cannot commit past its
+  deadline; only the host can stop a handler that never
+  returns at all.
 - `evict` — drops the store (values, versions, TTLs) and the
   secrets, advances the generation so pre-evict contexts are
   stale, and forces the next dispatch cold, mirroring instance
