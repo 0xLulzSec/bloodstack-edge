@@ -75,32 +75,123 @@ while building this package.
   where `priv` fields are sealed (the checker rejects even
   same-namespace reads of them). Handlers written inside this
   namespace are host code, not tenant code. The store snapshot is
-  committed back only on a non-5xx, in-limits response; a 5xx or
-  invalid response rolls back to the pre-dispatch store and leaves
-  the isolate cold. Snapshotting costs a store/secrets copy per
+  committed back only on a non-5xx, in-limits, in-deadline
+  response; a 5xx, invalid response, or passed deadline (504)
+  rolls back to the pre-dispatch store and leaves the isolate
+  cold. Snapshotting costs a store/secrets copy per
   dispatch — the wasm shape avoids it by keeping both host-side
   behind imports.
-- Capability calls (`kv_get`, `kv_put`, `secret_get`, `log_line`,
-  `fetch_stub`) check, in order: active context, deadline, grant
-  bit, destination scope, then charge the op budget. Denied and
-  missing are indistinguishable (no existence oracle); denials are
-  counted and spend no budget. Scope defaults to deny-all
-  (`Scope.none`): fetch hosts, secret names, and KV key prefixes
-  are opted in per isolate; `Scope.unrestricted` is the explicit
-  escape hatch. Known secret values are redacted from logs,
-  response body, and response headers; log lines are escaped to
-  one printable line.
+- Capability calls (`kv_get`, `kv_get_versioned`, `kv_put`,
+  `kv_put_ttl`, `kv_cas`, `kv_increment`, `kv_delete`,
+  `secret_get`, `log_line`, `fetch_stub`) check, in order: active
+  context, deadline, grant bit, destination scope, then charge
+  the op budget. Denied and missing are indistinguishable (no
+  existence oracle); grant/scope/invalid-argument denials are
+  counted and spend no budget, while CAS conflict and increment
+  overflow/non-numeric refusals do spend budget (probing is not
+  free) and are not counted as denials. Scope defaults to
+  deny-all (`Scope.none`): fetch hosts, secret names, and KV key
+  prefixes are opted in per isolate; `Scope.unrestricted` is the
+  explicit escape hatch. Known secret values are redacted from
+  logs, response body, and response headers; log lines are
+  escaped to one printable line.
 - `Limits` — method/path/header/body framing refused before the
   handler runs (400/405/413, without warming the isolate), invalid
   or oversized responses replaced after it returns (502), op
   budget, log/KV byte ceilings, and a deadline. The deadline is
   cooperative: capability calls refuse once the observed host time
-  (`Context.observe_time`, monotonic) passes it. Hard CPU
-  preemption is a host concern (fuel or epoch interruption in the
-  wasm runtime); the op budget is the cooperative layer.
-- `evict` — drops the store and the secrets, advances the
-  generation so pre-evict contexts are stale, and forces the next
-  dispatch cold, mirroring instance discard.
+  (`Context.observe_time`, monotonic) passes it, and a handler
+  that returns after the deadline was observed as passed gets a
+  504 with store rollback and a cold isolate — it outranks both
+  invalid framing and a handler 5xx, while returning exactly at
+  the deadline still commits. Hard CPU preemption is a host
+  concern (fuel or epoch interruption in the wasm runtime); the
+  op budget is the cooperative layer. A handler that never
+  observes time can still run long in this model; only the host
+  can stop it.
+- `evict` — drops the store (values, versions, TTLs) and the
+  secrets, advances the generation so pre-evict contexts are
+  stale, and forces the next dispatch cold, mirroring instance
+  discard. The store revision counter survives evict (below).
+
+## Consistency model
+
+- **Scope.** The KV store belongs to one isolate. There is no
+  cross-isolate or cross-tenant visibility, and no global store;
+  a shared/global KV would be a host import with its own model.
+- **Atomicity unit.** One dispatch. The context holds a snapshot
+  of store, versions, expiries, and revision; the handler reads
+  its own writes (read-your-writes) and never sees another
+  dispatch's uncommitted state (snapshot isolation). Commit is
+  all-or-nothing at dispatch end: a non-5xx, in-limits,
+  in-deadline response commits; a 5xx, invalid response, or
+  passed deadline (504) rolls back to the pre-dispatch snapshot
+  and leaves the isolate cold. Dispatches on one isolate are
+  serialized by the host calling `dispatch`; this model has no
+  concurrent dispatch on the same isolate, so CAS/increment
+  atomicity means "check-and-write in one capability call, no
+  interleaving dispatch", which is exactly the guarantee the wasm
+  host must preserve when it implements these as imports.
+- **Versions.** Each live entry has a version from the store's
+  monotonic revision counter; every successful mutation (put,
+  put_ttl, CAS swap, increment, delete) takes the next revision.
+  A version is never reused for a different value — not after
+  delete or expiry (no ABA), not after a rolled-back dispatch
+  (the revision counter alone does not roll back, so a version a
+  failed dispatch exposed cannot match a later write), and not
+  after evict. Version 0 means "no live entry".
+- **CAS.** `kv_cas(ctx, key, expected, value)` writes only when
+  the live version equals `expected`; `expected == 0` is
+  create-if-absent (absent or expired). Outcomes are distinct:
+  `Swapped`, `Conflict` (entry untouched, budget spent, not a
+  denial), `Denied` (grant/scope/invalid/capacity/budget). A swap
+  preserves the entry's TTL. The intended loop is
+  `kv_get_versioned` → compute → `kv_cas`, retrying on conflict;
+  across dispatches a stale version conflicts instead of losing
+  an update.
+- **Increment.** `kv_increment(ctx, key, delta)` is an atomic
+  signed read-modify-write returning the new value; absent or
+  expired starts from 0. It requires both KvRead and KvWrite and
+  both key prefixes, because the result is returned to the
+  handler. Non-numeric stored values, results below 0, and
+  overflow past u64 MAX refuse with the entry untouched.
+  Increment preserves TTL.
+- **TTL.** `kv_put_ttl(ctx, key, value, ttl_ms)` with
+  1 ≤ ttl_ms ≤ 30 days; 0 and over-cap refuse rather than meaning
+  "forever". Expiry is `last_observed_time + ttl_ms`; an entry is
+  live while `now < expires_at` and expired at equality.
+  Unconditional `kv_put` clears the TTL (whole-entry replace);
+  CAS and increment preserve it. Expiry is lazy plus swept:
+  capability calls treat expired as absent, dispatch sweeps the
+  isolate at `now_ms` before snapshotting and sweeps the context
+  before committing. Expiry is time passage, not a handler
+  write — rollback never resurrects an expired entry, and an
+  entry that expires during a successful request does not
+  commit. The clock is the host's (`dispatch(now_ms)` plus
+  monotonic `Context.observe_time`); a handler cannot move it
+  backwards or extend a TTL except by writing again.
+- **Delete.** `kv_delete` removes a live entry and advances the
+  revision; deleting an absent/expired key returns false.
+- **Capacity.** Entry-count (1024) and `max_kv_bytes` ceilings
+  are checked against live entries after purging expired ones,
+  so expired garbage never blocks a live write. A refused write
+  leaves the entry untouched.
+
+## Structured framing
+
+Host↔isolate traffic is an EDGE/1 length-prefixed text frame
+(`EDGE/1 REQ <METHOD> <path> <body_bytes> <header_count>`, header
+lines, then exactly `body_bytes` of body; `RES` carries the
+status instead of method/path). Decoding is strict: exact magic,
+canonical decimal lengths, header count and body length matching
+the bytes present exactly (truncation and trailing garbage both
+refuse), duplicate headers refuse, header names/values pass the
+same injection checks as dispatch, and caps (16 MiB body, 64
+headers, 64 KiB header lines) apply before dispatch `Limits`.
+The codec is structural only — an unknown method decodes and
+dispatch answers 405. `edge_handle` speaks only frames: malformed
+input or invalid UTF-8 is a framed 400, with no legacy path-only
+fallback, and the return value still signals output truncation.
 
 `fetch_stub` is deliberately a stub: it proves the grant+scope gate
 and budget charge without pretending a network exists. The gate

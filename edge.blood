@@ -15,9 +15,13 @@ namespace bloodstack_edge
 //
 // Every dispatch snapshots the store/secrets into the context and
 // commits the store back only when the handler finishes with a
-// non-5xx, in-limits response. A 5xx or invalid response rolls the
-// store back to its pre-dispatch state and leaves the isolate cold,
-// mirroring instance discard after a trap.
+// non-5xx, in-limits response inside its deadline. A 5xx, invalid
+// response, or a deadline observed as passed (504) rolls the store
+// back to its pre-dispatch state and leaves the isolate cold,
+// mirroring instance discard after a trap. The full consistency
+// model (snapshot isolation, per-key versions from a monotonic
+// store revision, CAS, atomic increment, TTL expiry) is written
+// out in DESIGN.md, "Consistency model".
 
 /// A host capability a handler may be granted for one request.
 @derive(Copy, Eq)
@@ -169,6 +173,28 @@ pub fn Response.text(status: u64, body: str) -> Response {
     Response { status, body: body.clone(), headers }
 }
 
+/// A live KV value with the version it was written at. Versions
+/// come from the store's monotonic revision counter: every
+/// successful mutation (put, CAS swap, increment, delete) takes
+/// the next revision, so a version is never reused for a different
+/// value -- not after delete/expiry, not after a rolled-back
+/// dispatch, not after evict. Version 0 means "no live entry" and
+/// is the expected version for create-if-absent CAS.
+pub struct KvEntry {
+    pub value: str
+    pub version: u64
+}
+
+/// Outcome of a compare-and-swap. Conflict (the live version did
+/// not match, store untouched) is distinct from Denied (grant,
+/// scope, invalid argument, capacity, or budget refused the call).
+@derive(Copy, Eq)
+pub enum CasOutcome {
+    Swapped
+    Conflict
+    Denied
+}
+
 /// Per-request context. Created fresh by dispatch, deactivated when
 /// dispatch returns. Bound to one tenant and one isolate generation;
 /// scratch, logs, and remaining budget live exactly one request. The
@@ -191,6 +217,9 @@ pub struct Context {
     priv log_bytes: u64
     priv denied: u64
     priv store: Map<str, str>
+    priv versions: Map<str, u64>
+    priv expires: Map<str, u64>
+    priv revision: u64
     priv secrets: Map<str, str>
     priv active: bool
 }
@@ -266,6 +295,9 @@ pub struct Isolate {
     priv scope: Scope
     priv limits: Limits
     priv store: Map<str, str>
+    priv versions: Map<str, u64>
+    priv expires: Map<str, u64>
+    priv revision: u64
     priv secrets: Map<str, str>
     priv requests: u64
     priv cold_starts: u64
@@ -280,6 +312,9 @@ pub fn Isolate.new(name: str, grants: Grants) -> Isolate {
         scope: Scope.none(),
         limits: Limits.default(),
         store: Map.new<str, str>(),
+        versions: Map.new<str, u64>(),
+        expires: Map.new<str, u64>(),
+        revision: 0,
         secrets: Map.new<str, str>(),
         requests: 0,
         cold_starts: 0,
@@ -438,6 +473,66 @@ priv fn store_bytes(store: Map<str, str>) -> u64 {
     total
 }
 
+priv fn kv_read_allowed(ctx: Context, key: str) -> bool {
+    ctx.scope.unrestricted
+        || (ctx.scope.kv_read_scoped && key.starts_with(ctx.scope.kv_read_prefix))
+}
+
+priv fn kv_write_allowed(ctx: Context, key: str) -> bool {
+    ctx.scope.unrestricted
+        || (ctx.scope.kv_write_scoped && key.starts_with(ctx.scope.kv_write_prefix))
+}
+
+/// Drop every entry whose TTL has passed at `now_ms` (an entry is
+/// live while now < expires_at, expired at equality). Expiry is
+/// time passage, not a handler write: dispatch sweeps the isolate
+/// before snapshotting and the context before committing, and a
+/// rollback never resurrects an entry that expired.
+priv fn purge_expired(mut store: Map<str, str>, mut versions: Map<str, u64>, mut expires: Map<str, u64>, now_ms: u64) {
+    let dead = Vec.new<str>()
+    for k in expires.keys_view() {
+        let at = expires.lookup(k) ?? std.u64.MAX
+        if now_ms >= at {
+            dead.push(k.clone())
+        }
+    }
+    for k in dead {
+        let _ = store.remove(k.clone())
+        let _ = versions.remove(k.clone())
+        let _ = expires.remove(k.clone())
+    }
+}
+
+priv fn purge_ctx_expired(mut ctx: Context) {
+    purge_expired(mut ctx.store, mut ctx.versions, mut ctx.expires, ctx.last_now_ms)
+}
+
+/// Whether writing `value` at `key` stays inside the entry-count
+/// and byte ceilings. Callers purge expired entries first, so
+/// expired garbage never blocks a live write.
+priv fn kv_capacity_ok(ctx: Context, key: str, value: str) -> bool {
+    let is_new = !ctx.store.contains(key)
+    if is_new && ctx.store.len() >= 1024 {
+        return false
+    }
+    let old = ctx.store.get_cloned(key) ?? ""
+    let next_total = store_bytes(ctx.store) - old.len() + value.len()
+    if is_new {
+        return sat_add(next_total, key.len()) <= ctx.limits.max_kv_bytes
+    }
+    next_total <= ctx.limits.max_kv_bytes
+}
+
+/// Take the next store revision as a fresh version. Refused at
+/// saturation rather than ever reusing a version.
+priv fn next_version(mut ctx: Context) -> Option<u64> {
+    if ctx.revision >= std.u64.MAX {
+        return Option.None
+    }
+    ctx.revision = ctx.revision + 1
+    Option.Some(ctx.revision)
+}
+
 // --- capability calls ---------------------------------------------------
 
 /// Host-side capability calls, gated on grant bit + scope + deadline
@@ -453,39 +548,231 @@ pub fn kv_get(mut ctx: Context, key: str) -> Option<str> {
         let _ = deny(mut ctx)
         return Option.None
     }
-    if !ctx.scope.unrestricted && !(ctx.scope.kv_read_scoped && key.starts_with(ctx.scope.kv_read_prefix)) {
+    if !kv_read_allowed(ctx, key) {
         let _ = deny(mut ctx)
         return Option.None
     }
     if !ctx.charge(1) { return Option.None }
+    purge_ctx_expired(mut ctx)
     ctx.store.get_cloned(key)
 }
 
+/// Like kv_get, but also returns the entry's version for a later
+/// kv_cas. Expired and missing are both None.
+pub fn kv_get_versioned(mut ctx: Context, key: str) -> Option<KvEntry> {
+    if !precheck(mut ctx, Capability.KvRead) {
+        return Option.None
+    }
+    if key.len() > 256 {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if !kv_read_allowed(ctx, key) {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if !ctx.charge(1) { return Option.None }
+    purge_ctx_expired(mut ctx)
+    let value = ctx.store.get_cloned(key) ?? {
+        return Option.None
+    }
+    Option.Some(KvEntry { value, version: ctx.versions.lookup(key) ?? 0 })
+}
+
+/// Unconditional write. Replaces the whole entry: any TTL on the
+/// key is cleared and the version advances to the next revision.
 pub fn kv_put(mut ctx: Context, key: str, value: str) -> bool {
+    kv_put_inner(mut ctx, key, value, Option.None)
+}
+
+/// Write with a time-to-live: the entry expires ttl_ms after the
+/// context's last observed host time (dispatch time, advanced by
+/// Context.observe_time). ttl_ms must be 1..=2592000000 (30 days);
+/// 0 and larger are refused, never treated as "forever".
+pub fn kv_put_ttl(mut ctx: Context, key: str, value: str, ttl_ms: u64) -> bool {
+    if ttl_ms == 0 || ttl_ms > 2592000000 {
+        if !precheck(mut ctx, Capability.KvWrite) {
+            return false
+        }
+        return deny(mut ctx)
+    }
+    kv_put_inner(mut ctx, key, value, Option.Some(ttl_ms))
+}
+
+priv fn kv_put_inner(mut ctx: Context, key: str, value: str, ttl_ms: Option<u64>) -> bool {
     if !precheck(mut ctx, Capability.KvWrite) {
         return false
     }
     if key.len() == 0 || key.len() > 256 || value.len() > 65536 {
         return deny(mut ctx)
     }
-    if !ctx.scope.unrestricted && !(ctx.scope.kv_write_scoped && key.starts_with(ctx.scope.kv_write_prefix)) {
+    if !kv_write_allowed(ctx, key) {
         return deny(mut ctx)
     }
-    let is_new = !ctx.store.contains(key)
-    if is_new && ctx.store.len() >= 1024 {
-        return deny(mut ctx)
-    }
-    let old = ctx.store.get_cloned(key) ?? ""
-    let next_total = store_bytes(ctx.store) - old.len() + value.len()
-    if is_new {
-        if sat_add(next_total, key.len()) > ctx.limits.max_kv_bytes {
-            return deny(mut ctx)
-        }
-    } else if next_total > ctx.limits.max_kv_bytes {
+    purge_ctx_expired(mut ctx)
+    if !kv_capacity_ok(ctx, key, value) {
         return deny(mut ctx)
     }
     if !ctx.charge(sat_add(1, value.len() / 1024)) { return false }
+    let version = next_version(mut ctx) ?? {
+        return deny(mut ctx)
+    }
     ctx.store.insert(key.clone(), value.clone())
+    ctx.versions.insert(key.clone(), version)
+    if ttl_ms is .Some(ttl) {
+        ctx.expires.insert(key.clone(), sat_add(ctx.last_now_ms, ttl))
+    } else {
+        let _ = ctx.expires.remove(key.clone())
+    }
+    true
+}
+
+/// Atomic compare-and-swap: writes `value` only when the live
+/// entry's version equals `expected_version` (0 = create only if
+/// absent or expired). The check and the write are one capability
+/// call, so no other dispatch can interleave between them; within
+/// a dispatch the handler's own earlier writes are visible
+/// (read-your-writes). A swap preserves any TTL on the key and
+/// advances the version. Conflict leaves value, version, and TTL
+/// untouched and is not counted as a denial, but it does spend op
+/// budget (probing versions is not free). Grant/scope/invalid
+/// refusals are Denied and spend nothing.
+pub fn kv_cas(mut ctx: Context, key: str, expected_version: u64, value: str) -> CasOutcome {
+    if !precheck(mut ctx, Capability.KvWrite) {
+        return CasOutcome.Denied
+    }
+    if key.len() == 0 || key.len() > 256 || value.len() > 65536 {
+        let _ = deny(mut ctx)
+        return CasOutcome.Denied
+    }
+    if !kv_write_allowed(ctx, key) {
+        let _ = deny(mut ctx)
+        return CasOutcome.Denied
+    }
+    if !ctx.charge(sat_add(1, value.len() / 1024)) {
+        return CasOutcome.Denied
+    }
+    purge_ctx_expired(mut ctx)
+    let live_version = if ctx.store.contains(key) {
+        ctx.versions.lookup(key) ?? 0
+    } else {
+        0
+    }
+    if live_version != expected_version {
+        return CasOutcome.Conflict
+    }
+    if !kv_capacity_ok(ctx, key, value) {
+        let _ = deny(mut ctx)
+        return CasOutcome.Denied
+    }
+    let version = next_version(mut ctx) ?? {
+        let _ = deny(mut ctx)
+        return CasOutcome.Denied
+    }
+    ctx.store.insert(key.clone(), value.clone())
+    ctx.versions.insert(key.clone(), version)
+    CasOutcome.Swapped
+}
+
+/// Atomic counter increment: reads, adds `delta`, and writes back
+/// as one capability call, returning the new value. An absent or
+/// expired key starts from 0. The stored value must be a plain
+/// unsigned decimal; a non-numeric value, a result below 0, or
+/// overflow past u64 MAX refuses (None) and leaves the entry
+/// untouched. Requires both KvRead and KvWrite (the new value is
+/// returned to the handler) and both key prefixes. Preserves any
+/// TTL, advances the version, charges 2 ops once grant+scope pass
+/// -- including for overflow/non-numeric refusals.
+pub fn kv_increment(mut ctx: Context, key: str, delta: i64) -> Option<u64> {
+    if !ctx.active || ctx.last_now_ms > ctx.deadline_ms
+        || !ctx.grants.has(Capability.KvRead)
+        || !ctx.grants.has(Capability.KvWrite) {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if key.len() == 0 || key.len() > 256 {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if !kv_read_allowed(ctx, key) || !kv_write_allowed(ctx, key) {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if !ctx.charge(2) { return Option.None }
+    purge_ctx_expired(mut ctx)
+    let current: u64 = 0
+    let existing = ctx.store.get_cloned(key)
+    if existing is .Some(raw) {
+        if raw.len() == 0 || raw.len() > 20 {
+            return Option.None
+        }
+        let i: u64 = 0
+        while i < raw.len() {
+            let b = raw.byte(i)
+            if b < 48 || b > 57 {
+                return Option.None
+            }
+            i = i + 1
+        }
+        current = std.num.parse_u64(raw) ?? {
+            return Option.None
+        }
+    }
+    let next: u64 = 0
+    if delta >= 0 {
+        let d = delta.to_u64()
+        if current > std.u64.MAX - d {
+            return Option.None
+        }
+        next = current + d
+    } else {
+        // Magnitude without overflowing on i64 MIN.
+        let magnitude = (0 - (delta + 1)).to_u64() + 1
+        if magnitude > current {
+            return Option.None
+        }
+        next = current - magnitude
+    }
+    let text = "${next}"
+    if !kv_capacity_ok(ctx, key, text) {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    let version = next_version(mut ctx) ?? {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    ctx.store.insert(key.clone(), text)
+    ctx.versions.insert(key.clone(), version)
+    Option.Some(next)
+}
+
+/// Delete a live entry. Returns false when the key was absent or
+/// already expired. A successful delete advances the store
+/// revision, so recreating the key later can never reuse the
+/// deleted entry's version (no ABA for CAS).
+pub fn kv_delete(mut ctx: Context, key: str) -> bool {
+    if !precheck(mut ctx, Capability.KvWrite) {
+        return false
+    }
+    if key.len() == 0 || key.len() > 256 {
+        return deny(mut ctx)
+    }
+    if !kv_write_allowed(ctx, key) {
+        return deny(mut ctx)
+    }
+    if !ctx.charge(1) { return false }
+    purge_ctx_expired(mut ctx)
+    if !ctx.store.contains(key) {
+        return false
+    }
+    let version = next_version(mut ctx) ?? {
+        return deny(mut ctx)
+    }
+    let _ = version
+    let _ = ctx.store.remove(key.clone())
+    let _ = ctx.versions.remove(key.clone())
+    let _ = ctx.expires.remove(key.clone())
     true
 }
 
@@ -516,6 +803,186 @@ pub fn log_line(mut ctx: Context, line: str) -> bool {
     let safe = escape_log(redact(ctx, line))
     ctx.log_bytes = sat_add(ctx.log_bytes, line.len())
     ctx.logs.push(safe)
+    true
+}
+
+/// Public dotted-quad check shared by the IPv4 path and every
+/// IPv6 form that embeds an IPv4 address (mapped, compatible,
+/// translated, NAT64, 6to4). Loopback, private, CGNAT, link-local
+/// (incl. cloud metadata), benchmarking, documentation-adjacent
+/// 192.0.0.0/24, multicast, and reserved space are not public.
+priv fn ipv4_public(a: u64, b: u64) -> bool {
+    !(a == 0 || a == 10 || a == 127 || a >= 224
+        || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127)
+        || (a == 198 && (b == 18 || b == 19)) || (a == 192 && b == 0))
+}
+
+priv fn hex_digit_value(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 { return Option.Some((b - 48).to_u64()) }
+    if b >= 97 && b <= 102 { return Option.Some((b - 87).to_u64()) }
+    Option.None
+}
+
+/// One side of an IPv6 literal as 16-bit groups. An embedded
+/// canonical dotted quad counts as two groups and is accepted
+/// only as the final component of the whole address.
+priv fn ipv6_side_groups(side: str, ipv4_allowed: bool) -> Option<Vec<u64>> {
+    let groups = Vec.new<u64>()
+    if side.is_empty() { return Option.Some(groups) }
+    let parts = side.split(":")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i]
+        if part.contains(".") {
+            if !ipv4_allowed || i + 1 != parts.len() {
+                return Option.None
+            }
+            let octets = part.split(".")
+            if octets.len() != 4 { return Option.None }
+            let values = Vec.new<u64>()
+            for octet in octets {
+                if octet.is_empty() || octet.len() > 3
+                    || (octet.len() > 1 && octet.starts_with("0")) {
+                    return Option.None
+                }
+                let n = std.num.parse_u64(octet) ?? {
+                    return Option.None
+                }
+                if n > 255 { return Option.None }
+                values.push(n)
+            }
+            groups.push(values[0] * 256 + values[1])
+            groups.push(values[2] * 256 + values[3])
+        } else {
+            if part.is_empty() || part.len() > 4 {
+                return Option.None
+            }
+            let value: u64 = 0
+            let j: u64 = 0
+            while j < part.len() {
+                let digit = hex_digit_value(part.byte(j)) ?? {
+                    return Option.None
+                }
+                value = value * 16 + digit
+                j = j + 1
+            }
+            groups.push(value)
+        }
+        i = i + 1
+    }
+    Option.Some(groups)
+}
+
+/// Expand an IPv6 literal (already lowercased, brackets removed)
+/// to its eight groups, or None when it is not a valid literal.
+/// Prefix matching on the text is not enough: 0:0:0:0:0:ffff:7f00:1
+/// and 64:ff9b::a9fe:a9fe name loopback/metadata without ever
+/// spelling ::1 or ::ffff:.
+priv fn parse_ipv6_groups(inner: str) -> Option<Vec<u64>> {
+    if inner.is_empty() || inner.contains("%") {
+        return Option.None
+    }
+    let compression = (try inner.find("::")).ok()
+    if compression is .Some(idx) {
+        let right_text = inner[idx + 2..].clone()
+        if right_text.contains("::") { return Option.None }
+        let left = ipv6_side_groups(inner[..idx].clone(), false) ?? {
+            return Option.None
+        }
+        let right = ipv6_side_groups(right_text, true) ?? {
+            return Option.None
+        }
+        if left.len() + right.len() > 7 { return Option.None }
+        let groups = Vec.new<u64>()
+        for g in left { groups.push(g) }
+        let zeros = 8 - left.len() - right.len()
+        let z: u64 = 0
+        while z < zeros {
+            groups.push(0)
+            z = z + 1
+        }
+        for g in right { groups.push(g) }
+        return Option.Some(groups)
+    }
+    let groups = ipv6_side_groups(inner, true) ?? {
+        return Option.None
+    }
+    if groups.len() != 8 { return Option.None }
+    Option.Some(groups)
+}
+
+/// Whether an expanded IPv6 address is a public fetch target.
+/// Every embedding form is unwrapped and its IPv4 payload held
+/// to the same public check as a bare dotted quad.
+priv fn ipv6_public(g: Vec<u64>) -> bool {
+    // Unspecified, loopback, and IPv4-compatible ::a.b.c.d.
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+        && g[4] == 0 && g[5] == 0 {
+        if g[6] == 0 && g[7] <= 1 { return false }
+        return ipv4_public(g[6] / 256, g[6] % 256)
+    }
+    // IPv4-mapped ::ffff:a.b.c.d.
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+        && g[4] == 0 && g[5] == 65535 {
+        return ipv4_public(g[6] / 256, g[6] % 256)
+    }
+    // IPv4-translated ::ffff:0:a.b.c.d.
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+        && g[4] == 65535 && g[5] == 0 {
+        return ipv4_public(g[6] / 256, g[6] % 256)
+    }
+    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+    if g[0] == 100 && g[1] == 65435
+        && (g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0
+            || g[2] == 1) {
+        return ipv4_public(g[6] / 256, g[6] % 256)
+    }
+    // 6to4 2002::/16 embeds the IPv4 relay in groups 1-2.
+    if g[0] == 8194 {
+        return ipv4_public(g[1] / 256, g[1] % 256)
+    }
+    // Teredo 2001:0000::/32 embeds obfuscated IPv4; refuse whole.
+    if g[0] == 8193 && g[1] == 0 { return false }
+    // Documentation 2001:db8::/32 and discard 100::/64.
+    if g[0] == 8193 && g[1] == 3512 { return false }
+    if g[0] == 256 && g[1] == 0 && g[2] == 0 && g[3] == 0 {
+        return false
+    }
+    // Unique-local fc00::/7, link-local fe80::/10, deprecated
+    // site-local fec0::/10, multicast ff00::/8.
+    if g[0] & 65024 == 64512 { return false }
+    if g[0] & 65472 == 65152 { return false }
+    if g[0] & 65472 == 65216 { return false }
+    if g[0] & 65280 == 65280 { return false }
+    // Anything left outside global unicast 2000::/3 is reserved
+    // or special-purpose space, not a public fetch target.
+    g[0] & 57344 == 8192
+}
+
+/// A host label in inet_aton numeric form: decimal digits, or a
+/// 0x-prefixed hex number. 127.0x0.0.1 and 169.254.0xa9.0xfe are
+/// addresses to a resolver, not DNS names, however they spell
+/// their octets.
+priv fn numeric_label(label: str) -> bool {
+    if label.is_empty() { return false }
+    if label.starts_with("0x") {
+        if label.len() <= 2 { return false }
+        let i: u64 = 2
+        while i < label.len() {
+            if hex_digit_value(label.byte(i)) is .None {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    let i: u64 = 0
+    while i < label.len() {
+        let b = label.byte(i)
+        if b < 48 || b > 57 { return false }
+        i = i + 1
+    }
     true
 }
 
@@ -571,10 +1038,10 @@ priv fn fetch_host(url: str) -> Option<str> {
             return Option.None
         }
         let inner = lower_ascii(authority[1..close].clone())
-        if inner == "::1" || inner == "::" || inner.starts_with("::ffff:")
-            || inner.starts_with("fe8") || inner.starts_with("fe9")
-            || inner.starts_with("fea") || inner.starts_with("feb")
-            || inner.starts_with("fc") || inner.starts_with("fd") {
+        let groups = parse_ipv6_groups(inner) ?? {
+            return Option.None
+        }
+        if !ipv6_public(groups) {
             return Option.None
         }
         return Option.Some(normalize_host(host))
@@ -613,7 +1080,6 @@ priv fn fetch_host(url: str) -> Option<str> {
     }
     // Host labels: alphanumerics, hyphen, dot. Anything else (incl.
     // underscore and %-encoding, already excluded) is refused.
-    let all_numeric: bool = true
     let m: u64 = 0
     while m < host.len() {
         let b = host.byte(m)
@@ -622,27 +1088,26 @@ priv fn fetch_host(url: str) -> Option<str> {
         if !digit && !alpha && b != 45 && b != 46 {
             return Option.None
         }
-        if !digit && b != 46 {
-            all_numeric = false
-        }
         m = m + 1
     }
-    if host.starts_with("0x") {
-        return Option.None
+    // Every label in inet_aton numeric form (decimal or 0x hex,
+    // mixed freely) makes the host an address spelling, not a DNS
+    // name: 127.0x0.0.1 reaches loopback through a resolver that
+    // parses hex octets. Only a canonical public dotted quad is
+    // accepted; single-number, short, octal, and hex forms refuse.
+    let labels = host.split(".")
+    let all_numeric: bool = true
+    for label in labels {
+        if !numeric_label(label) { all_numeric = false }
     }
     if all_numeric {
-        // inet_aton forms (single number, short forms) are refused;
-        // a dotted quad must be a public address.
-        let parts = host.split(".")
-        if parts.len() != 4 {
+        if labels.len() != 4 {
             return Option.None
         }
         let octets = Vec.new<u64>()
-        for part in parts {
-            if part.len() == 0 || part.len() > 3 {
-                return Option.None
-            }
-            if part.len() > 1 && part.starts_with("0") {
+        for part in labels {
+            if part.len() > 3 || part.starts_with("0x")
+                || (part.len() > 1 && part.starts_with("0")) {
                 return Option.None
             }
             let n = std.num.parse_u64(part) ?? 999
@@ -651,12 +1116,7 @@ priv fn fetch_host(url: str) -> Option<str> {
             }
             octets.push(n)
         }
-        let a = octets[0]
-        let b = octets[1]
-        if a == 0 || a == 10 || a == 127 || a >= 224
-            || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31)
-            || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127)
-            || (a == 198 && (b == 18 || b == 19)) || (a == 192 && b == 0) {
+        if !ipv4_public(octets[0], octets[1]) {
             return Option.None
         }
     }
@@ -685,7 +1145,10 @@ pub fn fetch_stub(mut ctx: Context, url: str) -> Option<str> {
 
 // --- dispatch -----------------------------------------------------------
 
-/// Outcome of one dispatch, including the accounting a host would log.
+/// Outcome of one dispatch, including the accounting a host would
+/// log. `committed` is true only when the handler's store snapshot
+/// was committed back; `timed_out` marks the deadline-passed 504
+/// path (always rolled back, isolate left cold).
 pub struct Outcome {
     pub response: Response
     pub cold_start: bool
@@ -693,6 +1156,8 @@ pub struct Outcome {
     pub ops_used: u64
     pub logs: Vec<str>
     pub generation: u64
+    pub committed: bool
+    pub timed_out: bool
 }
 
 priv fn valid_method(method: str) -> bool {
@@ -747,7 +1212,12 @@ priv fn refusal_body(status: u64) -> str {
 /// only act through the gated calls above. Invalid/oversized
 /// requests are refused before the handler runs (and do not warm
 /// the isolate); oversized/invalid/5xx responses roll the store
-/// back and leave the isolate cold.
+/// back and leave the isolate cold. So does a handler that returns
+/// after its deadline was observed as passed: the response is
+/// replaced with 504, nothing commits, and the isolate goes cold
+/// -- a late success is not a success. The deadline comparison is
+/// strict: returning with observed time exactly at the deadline
+/// still commits.
 pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Context, Request| -> Response) -> Outcome {
     iso.requests = sat_inc(iso.requests)
     let refusal = request_refusal(iso, req)
@@ -759,8 +1229,14 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
             ops_used: 0,
             logs: Vec.new<str>(),
             generation: iso.generation,
+            committed: false,
+            timed_out: false,
         }
     }
+    // Expiry sweep is host maintenance at dispatch time, before the
+    // snapshot: entries that expired while idle are gone for this
+    // request and no rollback below can resurrect them.
+    purge_expired(mut iso.store, mut iso.versions, mut iso.expires, now_ms)
     let cold = !iso.warm
     if cold {
         iso.cold_starts = sat_inc(iso.cold_starts)
@@ -782,6 +1258,9 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
         log_bytes: 0,
         denied: 0,
         store: iso.store.clone(),
+        versions: iso.versions.clone(),
+        expires: iso.expires.clone(),
+        revision: iso.revision,
         secrets: iso.secrets.clone(),
         active: true,
     }
@@ -795,12 +1274,18 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
     let safe_headers = Map.new<str, str>()
     for k in resp.headers.keys_view() {
         let v = resp.headers.get_cloned(k) ?? ""
+        // A secret in the header *name* leaks exactly like one in
+        // the value: redact the name too, and treat a name that
+        // needed redaction as invalid framing so the whole
+        // response is replaced rather than shipped renamed.
+        let safe_k = redact(ctx, k)
         if k.len() == 0 || k.len() > 128 || has_control(k, false)
-            || k.contains(" ") || k.contains(":") || has_control(v, true) {
+            || k.contains(" ") || k.contains(":") || has_control(v, true)
+            || safe_k != k {
             headers_ok = false
         }
         header_bytes = sat_add(header_bytes, sat_add(k.len(), v.len()))
-        safe_headers.insert(k.clone(), redact(ctx, v))
+        safe_headers.insert(safe_k, redact(ctx, v))
     }
     resp.headers = safe_headers
     let ops_used = if ctx.ops_left > iso.limits.op_budget {
@@ -811,12 +1296,23 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
     let invalid = resp.status < 100 || resp.status > 599 || !headers_ok
         || header_bytes > iso.limits.max_header_bytes
         || resp.body.len() > iso.limits.max_response_bytes
-    if invalid || resp.status >= 500 {
+    let timed_out = ctx.last_now_ms > ctx.deadline_ms
+    if timed_out || invalid || resp.status >= 500 {
         // Roll back: store keeps its pre-dispatch state, isolate
-        // stays/goes cold. An invalid response is replaced; a 5xx
-        // from the handler is passed through (already redacted).
+        // stays/goes cold. A passed deadline replaces the response
+        // with 504 (it outranks both invalid framing and a handler
+        // 5xx: the handler was already out of time), an invalid
+        // response is replaced with 502, and a handler 5xx is
+        // passed through (already redacted). The revision counter
+        // alone does not roll back, so a version a failed dispatch
+        // exposed can never be reused by a later write.
         iso.warm = false
-        let final = if invalid {
+        if ctx.revision > iso.revision {
+            iso.revision = ctx.revision
+        }
+        let final = if timed_out {
+            Response.text(504, "gateway timeout")
+        } else if invalid {
             Response.text(502, "invalid response")
         } else {
             resp
@@ -828,10 +1324,18 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
             ops_used,
             logs: ctx.logs.clone(),
             generation: iso.generation,
+            committed: false,
+            timed_out,
         }
     }
     if bound {
+        // Entries that expired during the request (observed time
+        // advanced past their TTL) do not commit.
+        purge_ctx_expired(mut ctx)
         iso.store = ctx.store.clone()
+        iso.versions = ctx.versions.clone()
+        iso.expires = ctx.expires.clone()
+        iso.revision = ctx.revision
     }
     iso.warm = true
     Outcome {
@@ -841,33 +1345,247 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
         ops_used,
         logs: ctx.logs.clone(),
         generation: iso.generation,
+        committed: bound,
+        timed_out: false,
     }
 }
 
 /// Evict a warm isolate: the next dispatch is a cold start again,
-/// the store and secrets are dropped, and the generation advances
-/// so any context from before the evict is stale. Mirrors instance
-/// discard after a trap or tenant removal.
+/// the store (values, versions, TTLs) and secrets are dropped, and
+/// the generation advances so any context from before the evict is
+/// stale. The revision counter deliberately survives, so versions
+/// are never reused even across eviction. Mirrors instance discard
+/// after a trap or tenant removal.
 pub fn evict(mut iso: Isolate) {
     iso.warm = false
     iso.store = Map.new<str, str>()
+    iso.versions = Map.new<str, u64>()
+    iso.expires = Map.new<str, u64>()
     iso.secrets = Map.new<str, str>()
     iso.generation = sat_inc(iso.generation)
 }
 
-/// Wasm entry point: one request in, one response out, through the
-/// same dispatch path. Blood has no mutable globals, so each call
-/// builds its isolate fresh; warm state across calls is the host's
-/// to keep and pass back in (see DESIGN.md). The example handler
-/// needs no capabilities, so it gets none, and the request path is
-/// never reflected into the body. Returns the number of bytes the
-/// full output needs; when that exceeds the output buffer only a
-/// prefix is written and the caller detects truncation from the
-/// return value. Invalid UTF-8 is a 400, never a silent fallback.
+// --- structured framing -------------------------------------------------
+//
+// The wire format between host and isolate is a length-prefixed
+// text frame, never ad-hoc "status:body" concatenation:
+//
+//   EDGE/1 REQ <METHOD> <path> <body_bytes> <header_count>\n
+//   <name>: <value>\n            (header_count lines)
+//   <body: exactly body_bytes bytes, no trailing newline>
+//
+//   EDGE/1 RES <status> <body_bytes> <header_count>\n
+//   <name>: <value>\n            (header_count lines)
+//   <body: exactly body_bytes bytes, no trailing newline>
+//
+// Decoding is strict: exact magic, canonical decimal lengths (no
+// sign, no leading zeros), header count and body length must match
+// the bytes present exactly (truncation and trailing garbage both
+// refuse), duplicate header names refuse, and header names/values
+// pass the same injection checks dispatch applies. Caps: body
+// 16 MiB, 64 headers, 64 KiB of header lines; dispatch Limits
+// still apply on top. The codec is structural only -- an unknown
+// method decodes fine and dispatch answers 405.
+
+priv struct FrameParts {
+    priv first: Vec<str>
+    priv headers: Map<str, str>
+    priv body: str
+}
+
+priv fn parse_canonical_u64(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 19 {
+        return Option.None
+    }
+    if s.len() > 1 && s.starts_with("0") {
+        return Option.None
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        i = i + 1
+    }
+    let n = std.num.parse_u64(s) ?? {
+        return Option.None
+    }
+    Option.Some(n)
+}
+
+priv fn valid_frame_method(method: str) -> bool {
+    if method.len() == 0 || method.len() > 16 {
+        return false
+    }
+    let i: u64 = 0
+    while i < method.len() {
+        let b = method.byte(i)
+        if b < 65 || b > 90 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn valid_frame_path(path: str) -> bool {
+    path.len() > 0 && path.len() <= 4096 && path.starts_with("/")
+        && !has_control(path, false) && !path.contains(" ")
+}
+
+priv fn valid_header_pair(name: str, value: str) -> bool {
+    name.len() > 0 && name.len() <= 128 && !has_control(name, false)
+        && !name.contains(" ") && !name.contains(":")
+        && !has_control(value, true)
+}
+
+priv fn encode_frame(first_line: str, headers: Map<str, str>, body: str) -> Option<str> {
+    if body.len() > 16777216 || headers.len() > 64 {
+        return Option.None
+    }
+    let out = "${first_line} ${body.len()} ${headers.len()}\n"
+    let header_bytes: u64 = 0
+    for k in headers.keys_view() {
+        let v = headers.get_cloned(k) ?? ""
+        if !valid_header_pair(k, v) {
+            return Option.None
+        }
+        header_bytes = sat_add(header_bytes, sat_add(k.len(), sat_add(v.len(), 4)))
+        if header_bytes > 65536 {
+            return Option.None
+        }
+        out.push("${k}: ${v}\n")
+    }
+    out.push(body)
+    Option.Some(out)
+}
+
+priv fn decode_frame(text: str, kind: str, tokens: u64) -> Option<FrameParts> {
+    if text.len() > 16842752 {
+        return Option.None
+    }
+    let nl = text.find("\n") ?? {
+        return Option.None
+    }
+    if nl > 8192 {
+        return Option.None
+    }
+    let first = text[..nl].clone()
+    if has_control(first, false) {
+        return Option.None
+    }
+    let parts = first.split(" ")
+    if parts.len() != tokens || parts[0] != "EDGE/1" || parts[1] != kind {
+        return Option.None
+    }
+    let body_len = parse_canonical_u64(parts[tokens - 2].clone()) ?? {
+        return Option.None
+    }
+    let header_count = parse_canonical_u64(parts[tokens - 1].clone()) ?? {
+        return Option.None
+    }
+    if body_len > 16777216 || header_count > 64 {
+        return Option.None
+    }
+    let headers = Map.new<str, str>()
+    let pos = nl + 1
+    let seen: u64 = 0
+    while seen < header_count {
+        let end = text.find_from("\n", pos) ?? {
+            return Option.None
+        }
+        let line = text[pos..end].clone()
+        let sep = line.find(": ") ?? {
+            return Option.None
+        }
+        let name = line[..sep].clone()
+        let value = line[sep + 2..].clone()
+        if !valid_header_pair(name, value) || headers.contains(name) {
+            return Option.None
+        }
+        headers.insert(name, value)
+        pos = end + 1
+        if pos > 73728 {
+            return Option.None
+        }
+        seen = seen + 1
+    }
+    if text.len() - pos != body_len {
+        return Option.None
+    }
+    Option.Some(FrameParts { first: parts, headers, body: text[pos..].clone() })
+}
+
+/// Encode a request as an EDGE/1 frame. None when the method,
+/// path, headers, or body cannot be framed safely.
+pub fn encode_request_frame(req: Request) -> Option<str> {
+    if !valid_frame_method(req.method) || !valid_frame_path(req.path) {
+        return Option.None
+    }
+    encode_frame("EDGE/1 REQ ${req.method} ${req.path}", req.headers, req.body)
+}
+
+/// Decode an EDGE/1 request frame. None on any structural defect;
+/// there is no lenient fallback and no legacy path-only form.
+pub fn decode_request_frame(text: str) -> Option<Request> {
+    let frame = decode_frame(text, "REQ", 6) ?? {
+        return Option.None
+    }
+    let method = frame.first[2].clone()
+    let path = frame.first[3].clone()
+    if !valid_frame_method(method) || !valid_frame_path(path) {
+        return Option.None
+    }
+    Option.Some(Request { method, path, body: frame.body, headers: frame.headers })
+}
+
+/// Encode a response as an EDGE/1 frame. None when the status is
+/// outside 100..=599 or the headers/body cannot be framed safely.
+pub fn encode_response_frame(resp: Response) -> Option<str> {
+    if resp.status < 100 || resp.status > 599 {
+        return Option.None
+    }
+    encode_frame("EDGE/1 RES ${resp.status}", resp.headers, resp.body)
+}
+
+/// Decode an EDGE/1 response frame. None on any structural defect.
+pub fn decode_response_frame(text: str) -> Option<Response> {
+    let frame = decode_frame(text, "RES", 5) ?? {
+        return Option.None
+    }
+    let status = parse_canonical_u64(frame.first[2].clone()) ?? {
+        return Option.None
+    }
+    if status < 100 || status > 599 {
+        return Option.None
+    }
+    Option.Some(Response { status, body: frame.body, headers: frame.headers })
+}
+
+/// Wasm entry point: one EDGE/1 request frame in, one EDGE/1
+/// response frame out, through the same dispatch path. Blood has
+/// no mutable globals, so each call builds its isolate fresh; warm
+/// state across calls is the host's to keep and pass back in (see
+/// DESIGN.md). The example handler needs no capabilities, so it
+/// gets none, and the request path is never reflected into the
+/// body. Returns the number of bytes the full output frame needs;
+/// when that exceeds the output buffer only a prefix is written
+/// and the caller detects truncation from the return value.
+/// Invalid UTF-8 or a malformed frame is a framed 400, never a
+/// silent fallback.
 @export("edge_handle")
 pub fn edge_handle(req: [u8], mut out: [u8]) -> u64 {
-    let path = std.text.from_utf8_slice(req) ?? ""
-    let outcome = if path.len() == 0 && req.len() > 0 {
+    let text = std.text.from_utf8_slice(req) ?? ""
+    let parsed: Option<Request> = if text.len() == 0 {
+        Option.None
+    } else {
+        decode_request_frame(text)
+    }
+    let outcome = if parsed is .Some(request) {
+        let iso = Isolate.new("wasm", Grants.none())
+        dispatch(mut iso, request, 0, wasm_handler)
+    } else {
         Outcome {
             response: Response.text(400, "bad request"),
             cold_start: true,
@@ -875,13 +1593,13 @@ pub fn edge_handle(req: [u8], mut out: [u8]) -> u64 {
             ops_used: 0,
             logs: Vec.new<str>(),
             generation: 1,
+            committed: false,
+            timed_out: false,
         }
-    } else {
-        let iso = Isolate.new("wasm", Grants.none())
-        dispatch(mut iso, Request.new("GET", if path.len() == 0 { "/" } else { path }, ""), 0, wasm_handler)
     }
-    let text = "${outcome.response.status}:${outcome.response.body}"
-    let bytes = std.bytes.of_str(text)
+    let framed = encode_response_frame(outcome.response)
+        ?? "EDGE/1 RES 502 16 0\ninvalid response"
+    let bytes = std.bytes.of_str(framed)
     let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
     let i: u64 = 0
     while i < n {

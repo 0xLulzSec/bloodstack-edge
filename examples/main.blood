@@ -4,39 +4,69 @@ namespace bloodstack_edge
 // (cold) against repeat dispatch on a warm isolate, timed with the
 // monotonic clock. Numbers are this machine, this build; DESIGN.md
 // explains what they do and do not prove about a wasm host.
+//
+// The handler receives only the per-request Context and the
+// Request -- never the Isolate -- and reaches KV/log only through
+// the gated capability calls. Scope must opt the KV prefix in;
+// grant bits alone deny.
 
-priv fn demo_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+priv fn demo_handler(mut ctx: Context, req: Request) -> Response {
     let _ = log_line(mut ctx, "${req.method} ${req.path}")
     if req.path == "/count" {
-        let n = kv_get(mut ctx, iso, "count") ?? "0"
-        let next = (std.num.parse_u64(n) ?? 0) + 1
-        let _ = kv_put(mut ctx, mut iso, "count", "${next}")
-        return Response.text(200, "count=${next}")
+        // Atomic counter: read-modify-write in one capability call.
+        let next = kv_increment(mut ctx, "count", 1)
+        if next is .Some(n) {
+            return Response.text(200, "count=${n}")
+        }
+        return Response.text(403, "kv increment denied")
     }
-    Response.text(200, "hello from ${iso.name}")
+    if req.path == "/session" {
+        // TTL write, then a versioned read + CAS swap that
+        // preserves the TTL.
+        if !kv_put_ttl(mut ctx, "session", "anon", 60000) {
+            return Response.text(403, "kv write denied")
+        }
+        let entry = kv_get_versioned(mut ctx, "session") ?? KvEntry { value: "?", version: 0 }
+        let outcome = kv_cas(mut ctx, "session", entry.version, "known")
+        if outcome == CasOutcome.Swapped {
+            return Response.text(200, "session=${entry.value}@${entry.version} -> known")
+        }
+        return Response.text(409, "session conflict")
+    }
+    Response.text(200, "hello from ${ctx.tenant()}")
+}
+
+priv fn demo_isolate(name: str, grants: Grants) -> Isolate {
+    let iso = Isolate.new(name, grants)
+    iso.with_scope(Scope.none().kv_prefix(""))
+    iso
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite).with(Capability.Log)
-    let iso = Isolate.new("demo", grants)
+    let iso = demo_isolate("demo", grants)
     let first = dispatch(mut iso, Request.new("GET", "/count", ""), 0, demo_handler)
     let second = dispatch(mut iso, Request.new("GET", "/count", ""), 0, demo_handler)
-    std.sys.Stdio.write_out("first:  ${first.response.status} ${first.response.body} cold=${first.cold_start}\n")?
-    std.sys.Stdio.write_out("second: ${second.response.status} ${second.response.body} cold=${second.cold_start}\n")?
+    let session = dispatch(mut iso, Request.new("GET", "/session", ""), 0, demo_handler)
+    std.sys.Stdio.write_out("first:   ${first.response.status} ${first.response.body} cold=${first.cold_start} committed=${first.committed}\n")?
+    std.sys.Stdio.write_out("second:  ${second.response.status} ${second.response.body} cold=${second.cold_start} committed=${second.committed}\n")?
+    std.sys.Stdio.write_out("session: ${session.response.status} ${session.response.body}\n")?
+    let frame = encode_request_frame(Request.new("GET", "/count", "")) ?? ""
+    std.sys.Stdio.write_out("frame:   ${frame}")?
 
     let rounds: u64 = 20000
     let t0 = std.sys.Clock.now()
     let i: u64 = 0
     let sink: u64 = 0
     while i < rounds {
-        let fresh = Isolate.new("bench", grants)
+        let fresh = demo_isolate("bench", grants)
         let out = dispatch(mut fresh, Request.new("GET", "/count", ""), 0, demo_handler)
         sink = sink + out.response.status
         i = i + 1
     }
     let cold_ns = std.sys.Clock.now() - t0
 
-    let warm_iso = Isolate.new("bench", grants)
+    let warm_iso = demo_isolate("bench", grants)
     let _ = dispatch(mut warm_iso, Request.new("GET", "/count", ""), 0, demo_handler)
     let t1 = std.sys.Clock.now()
     let j: u64 = 0

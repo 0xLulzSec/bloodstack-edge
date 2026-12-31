@@ -110,6 +110,14 @@ priv fn secret_echo_handler(mut ctx: Context, req: Request) -> Response {
     Response.text(200, value)
 }
 
+priv fn secret_header_name_handler(mut ctx: Context, req: Request) -> Response {
+    let value = secret_get(mut ctx, "api-key") ?? "missing"
+    let resp = Response.text(200, "ok")
+    resp.headers.insert("x-${value}", "1")
+    resp.headers.insert("x-note", value)
+    resp
+}
+
 priv fn log_flood_handler(mut ctx: Context, req: Request) -> Response {
     let ok: u64 = 0
     if log_line(mut ctx, "0123456789") { ok = ok + 1 }
@@ -141,6 +149,93 @@ priv fn scratch_cap_handler(mut ctx: Context, req: Request) -> Response {
     let big = ctx.scratch_put("big", std.text.repeat("x", 8193))
     let small = ctx.scratch_put("small", "v")
     Response.text(200, "${big}:${small}")
+}
+
+priv fn cas_name(outcome: CasOutcome) -> str {
+    match outcome {
+        CasOutcome.Swapped => "swapped",
+        CasOutcome.Conflict => "conflict",
+        CasOutcome.Denied => "denied",
+    }
+}
+
+priv fn cas_script_handler(mut ctx: Context, req: Request) -> Response {
+    let create = kv_cas(mut ctx, "k", 0, "a")
+    let again = kv_cas(mut ctx, "k", 0, "b")
+    let entry = kv_get_versioned(mut ctx, "k") ?? KvEntry { value: "?", version: 0 }
+    let stale = kv_cas(mut ctx, "k", entry.version + 99, "c")
+    let swap = kv_cas(mut ctx, "k", entry.version, "c")
+    let after = kv_get_versioned(mut ctx, "k") ?? KvEntry { value: "?", version: 0 }
+    Response.text(200, "${cas_name(create)}:${cas_name(again)}:${entry.value}@${entry.version}:${cas_name(stale)}:${cas_name(swap)}:${after.value}@${after.version}")
+}
+
+priv fn cas_probe_handler(mut ctx: Context, req: Request) -> Response {
+    let expected = std.num.parse_u64(req.body) ?? 999
+    let outcome = kv_cas(mut ctx, "k", expected, "z")
+    let current = kv_get(mut ctx, "k") ?? "-"
+    Response.text(200, "${cas_name(outcome)}:${current}")
+}
+
+priv fn versioned_handler(mut ctx: Context, req: Request) -> Response {
+    let entry = kv_get_versioned(mut ctx, req.body)
+    if entry is .Some(e) {
+        return Response.text(200, "${e.value}@${e.version}")
+    }
+    Response.text(200, "absent")
+}
+
+priv fn increment_handler(mut ctx: Context, req: Request) -> Response {
+    let delta = std.num.parse_i64(req.body) ?? 0
+    let next = kv_increment(mut ctx, "k", delta)
+    if next is .Some(v) {
+        return Response.text(200, "${v}")
+    }
+    Response.text(200, "refused")
+}
+
+priv fn ttl_put_handler(mut ctx: Context, req: Request) -> Response {
+    let ttl = std.num.parse_u64(req.body) ?? 0
+    if kv_put_ttl(mut ctx, "k", "v", ttl) {
+        return Response.text(200, "written")
+    }
+    Response.text(403, "ttl write denied")
+}
+
+priv fn ttl_observe_handler(mut ctx: Context, req: Request) -> Response {
+    let _ = kv_put_ttl(mut ctx, "k", "v", 100)
+    ctx.observe_time(150)
+    Response.text(200, "ok")
+}
+
+priv fn delete_handler(mut ctx: Context, req: Request) -> Response {
+    if kv_delete(mut ctx, req.body) {
+        return Response.text(200, "deleted")
+    }
+    Response.text(200, "absent")
+}
+
+priv fn fail_put_k_handler(mut ctx: Context, req: Request) -> Response {
+    let _ = kv_put(mut ctx, "k", "x")
+    Response.text(500, "boom")
+}
+
+priv fn late_success_handler(mut ctx: Context, req: Request) -> Response {
+    let _ = kv_put(mut ctx, "count", "99")
+    ctx.observe_time(ctx.deadline_ms() + 1)
+    Response.text(200, "late")
+}
+
+priv fn late_fail_handler(mut ctx: Context, req: Request) -> Response {
+    ctx.observe_time(ctx.deadline_ms() + 1)
+    Response.text(500, "boom")
+}
+
+priv fn boundary_handler(mut ctx: Context, req: Request) -> Response {
+    ctx.observe_time(ctx.deadline_ms())
+    if !kv_put(mut ctx, "count", "7") {
+        return Response.text(403, "kv write denied")
+    }
+    Response.text(200, "on time")
 }
 
 test "grants mask" {
@@ -263,9 +358,32 @@ test "fetch denies metadata, private, and obfuscated targets even unrestricted" 
         "https://[::1]/",
         "https://[fd00:ec2::254]/",
         "https://[::ffff:169.254.169.254]/",
+        // Expanded / embedded spellings of the same targets:
+        // prefix matching on the literal text waved these through.
+        "https://[0:0:0:0:0:0:0:1]/",
+        "https://[0::1]/",
+        "https://[0:0:0:0:0:ffff:127.0.0.1]/",
+        "https://[0:0:0:0:0:ffff:7f00:1]/",
+        "https://[::ffff:0:a9fe:a9fe]/",
+        "https://[::127.0.0.1]/",
+        "https://[64:ff9b::a9fe:a9fe]/",
+        "https://[64:ff9b::169.254.169.254]/",
+        "https://[64:ff9b:1::7f00:1]/",
+        "https://[2002:7f00:1::]/",
+        "https://[2001:0:7f00:1::]/",
+        "https://[fe80::1]/",
+        "https://[0fe8:0:0:0:0:0:0:1]/",
+        "https://[ff02::1]/",
+        "https://[not-an-ip]/",
+        "https://[::ffff:999.1.1.1]/",
         "https://2852039166/",
         "https://0xa9fea9fe/",
         "https://0177.0.0.1/",
+        // Mixed-radix IPv4: hex octets among decimal ones.
+        "https://127.0x0.0.1/",
+        "https://169.254.0xa9.0xfe/",
+        "https://0x7f.0.0.1/",
+        "https://127.1/",
         "http://api.example.com/",
         "https://user@api.example.com/",
         "https://api.example.com:8443/",
@@ -277,6 +395,8 @@ test "fetch denies metadata, private, and obfuscated targets even unrestricted" 
     }
     assert dispatch(mut iso, Request.new("POST", "/", "https://api.example.com/"), 0, fetch_probe_handler).response.status == 200
     assert dispatch(mut iso, Request.new("POST", "/", "https://8.8.8.8/"), 0, fetch_probe_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("POST", "/", "https://[2606:4700:4700::1111]/"), 0, fetch_probe_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("POST", "/", "https://[64:ff9b::808:808]/"), 0, fetch_probe_handler).response.status == 200
 }
 
 test "oversized body refused before handler, oversized response replaced, neither warms" {
@@ -302,12 +422,17 @@ test "op budget exhausts and charge refuses beyond it" {
     assert out.ops_used == 5
 }
 
-test "deadline denies capability calls, never moves backwards, and saturates" {
+test "deadline denies capability calls, never moves backwards, saturates, answers 504" {
     let iso = Isolate.new("timed", Grants.all())
     iso.with_scope(Scope.none().kv_prefix(""))
     let out = dispatch(mut iso, Request.new("GET", "/", ""), 5000, deadline_handler)
-    assert out.response.status == 403
+    // The handler returned 403 after observing a passed deadline;
+    // dispatch replaces any late response with 504 and rolls back.
+    assert out.response.status == 504
+    assert out.timed_out
+    assert !out.committed
     assert out.denied == 1
+    assert !iso.is_warm()
     let edge = Isolate.new("edge-clock", Grants.all())
     let saturated = dispatch(mut edge, Request.new("GET", "/", ""), std.u64.MAX - 10, deadline_value_handler)
     assert saturated.response.body == "18446744073709551615"
@@ -353,6 +478,15 @@ test "secret values are redacted from logs and response, log lines escaped" {
     assert !line.contains("s3cret-value")
     assert !line.contains("\n")
     assert line.contains("\\n")
+    // A secret in a response header *name* is redacted and the
+    // response replaced, never shipped with the name intact.
+    let named = dispatch(mut iso, Request.new("GET", "/", ""), 0, secret_header_name_handler)
+    assert named.response.status == 502
+    assert !named.response.body.contains("s3cret-value")
+    for name in named.response.headers.keys_view() {
+        assert !name.contains("s3cret-value")
+        assert !(named.response.headers.get_cloned(name) ?? "").contains("s3cret-value")
+    }
 }
 
 test "log and kv caps refuse oversized writes" {
@@ -402,21 +536,271 @@ test "handler 5xx rolls back kv writes and leaves the isolate cold" {
     assert next.response.body == "2"
 }
 
-test "edge_handle never reflects the path, rejects bad utf8, signals truncation" {
-    let out = Vec.filled<u8>(64, 32)
-    let needed = edge_handle(std.bytes.of_str("/<script>alert(1)</script>"), mut out)
-    assert needed <= 64
+test "edge_handle speaks EDGE/1 frames, never reflects the path, signals truncation" {
+    let frame = encode_request_frame(Request.new("GET", "/<script>alert(1)</script>", "")) ?? ""
+    assert frame == "EDGE/1 REQ GET /<script>alert(1)</script> 0 0\n"
+    let out = Vec.filled<u8>(256, 32)
+    let needed = edge_handle(std.bytes.of_str(frame), mut out)
+    assert needed <= 256
     let text = std.text.from_utf8_slice(out[..needed]) ?? ""
-    assert text == "200:hello from edge"
+    let resp = decode_response_frame(text) ?? Response.text(0, "")
+    assert resp.status == 200
+    assert resp.body == "hello from edge"
     assert !text.contains("script")
+    // Legacy path-only and status:body forms are not accepted.
+    let legacy = Vec.filled<u8>(256, 32)
+    let needed_legacy = edge_handle(std.bytes.of_str("/"), mut legacy)
+    let legacy_resp = decode_response_frame(std.text.from_utf8_slice(legacy[..needed_legacy]) ?? "") ?? Response.text(0, "")
+    assert legacy_resp.status == 400
     let small = Vec.filled<u8>(4, 32)
-    let needed_small = edge_handle(std.bytes.of_str("/"), mut small)
+    let needed_small = edge_handle(std.bytes.of_str(frame), mut small)
     assert needed_small > 4
     let bad = Vec.new<u8>()
     bad.push(255)
     bad.push(254)
-    let out_bad = Vec.filled<u8>(64, 32)
+    let out_bad = Vec.filled<u8>(256, 32)
     let needed_bad = edge_handle(bad, mut out_bad)
-    let text_bad = std.text.from_utf8_slice(out_bad[..needed_bad]) ?? ""
-    assert text_bad == "400:bad request"
+    let bad_resp = decode_response_frame(std.text.from_utf8_slice(out_bad[..needed_bad]) ?? "") ?? Response.text(0, "")
+    assert bad_resp.status == 400
+    assert bad_resp.body == "bad request"
+}
+
+test "cas create-if-absent, conflict leaves entry untouched, swap advances version" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso = Isolate.new("cas", grants)
+    iso.with_scope(Scope.none().kv_prefix(""))
+    let out = dispatch(mut iso, Request.new("POST", "/", ""), 0, cas_script_handler)
+    assert out.response.body == "swapped:conflict:a@1:conflict:swapped:c@2"
+    assert out.denied == 0
+    assert out.committed
+    // A version read in an earlier dispatch is stale after a swap.
+    assert dispatch(mut iso, Request.new("POST", "/", "2"), 0, cas_probe_handler).response.body == "swapped:z"
+    assert dispatch(mut iso, Request.new("POST", "/", "2"), 0, cas_probe_handler).response.body == "conflict:z"
+    assert dispatch(mut iso, Request.new("POST", "/", "0"), 0, cas_probe_handler).response.body == "conflict:z"
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 0, versioned_handler).response.body == "z@3"
+}
+
+test "cas without grant or scope is denied, not conflict" {
+    let readonly = Isolate.new("cas-ro", Grants.none().with(Capability.KvRead))
+    readonly.with_scope(Scope.none().kv_prefix(""))
+    let out = dispatch(mut readonly, Request.new("POST", "/", "0"), 0, cas_probe_handler)
+    assert out.response.body == "denied:-"
+    assert out.denied == 1
+    let scoped = Isolate.new("cas-scoped", Grants.all())
+    scoped.with_scope(Scope.none().kv_prefix("app/"))
+    let out2 = dispatch(mut scoped, Request.new("POST", "/", "0"), 0, cas_probe_handler)
+    assert out2.response.body == "denied:-"
+    // CAS write and the probe's follow-up read are both out of prefix.
+    assert out2.denied == 2
+}
+
+test "kv_increment is atomic, signed, and refuses non-numeric overflow underflow" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso = Isolate.new("incr", grants)
+    iso.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch(mut iso, Request.new("POST", "/", "5"), 0, increment_handler).response.body == "5"
+    assert dispatch(mut iso, Request.new("POST", "/", "-2"), 0, increment_handler).response.body == "3"
+    assert dispatch(mut iso, Request.new("POST", "/", "-4"), 0, increment_handler).response.body == "refused"
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 0, versioned_handler).response.body == "3@2"
+    assert dispatch(mut iso, Request.new("POST", "/", "-3"), 0, increment_handler).response.body == "0"
+    // Non-numeric stored value: refused, untouched.
+    assert dispatch(mut iso, Request.new("POST", "/", "abc"), 0, kv_value_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("POST", "/", "1"), 0, increment_handler).response.body == "refused"
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 0, kv_probe_handler).response.body == "abc"
+    // Overflow at u64 MAX: refused, untouched.
+    assert dispatch(mut iso, Request.new("POST", "/", "18446744073709551615"), 0, kv_value_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("POST", "/", "1"), 0, increment_handler).response.body == "refused"
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 0, kv_probe_handler).response.body == "18446744073709551615"
+    assert dispatch(mut iso, Request.new("POST", "/", "0"), 0, increment_handler).response.body == "18446744073709551615"
+}
+
+test "kv_increment requires both read and write grants and prefixes" {
+    let readonly = Isolate.new("incr-ro", Grants.none().with(Capability.KvRead))
+    readonly.with_scope(Scope.none().kv_prefix(""))
+    let out = dispatch(mut readonly, Request.new("POST", "/", "1"), 0, increment_handler)
+    assert out.response.body == "refused"
+    assert out.denied == 1
+    let writeonly = Isolate.new("incr-wo", Grants.none().with(Capability.KvWrite))
+    writeonly.with_scope(Scope.none().kv_prefix(""))
+    let out2 = dispatch(mut writeonly, Request.new("POST", "/", "1"), 0, increment_handler)
+    assert out2.response.body == "refused"
+    assert out2.denied == 1
+    let split = Isolate.new("incr-split", Grants.all())
+    split.with_scope(Scope.none().kv_read_prefix("app/").kv_write_prefix(""))
+    let out3 = dispatch(mut split, Request.new("POST", "/", "1"), 0, increment_handler)
+    assert out3.response.body == "refused"
+    assert out3.denied == 1
+}
+
+test "ttl expires at the boundary, put clears it, cas and increment preserve it" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso = Isolate.new("ttl", grants)
+    iso.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch(mut iso, Request.new("POST", "/", "500"), 1000, ttl_put_handler).response.body == "written"
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 1499, kv_probe_handler).response.body == "v"
+    let expired = dispatch(mut iso, Request.new("GET", "/", "k"), 1500, kv_probe_handler)
+    assert expired.response.status == 403
+    assert expired.denied == 0
+    // Expired counts as absent for create-if-absent CAS; the old
+    // version conflicts.
+    assert dispatch(mut iso, Request.new("POST", "/", "1"), 1500, cas_probe_handler).response.body == "conflict:-"
+    assert dispatch(mut iso, Request.new("POST", "/", "0"), 1500, cas_probe_handler).response.body == "swapped:z"
+    // CAS preserves TTL.
+    let iso2 = Isolate.new("ttl-cas", grants)
+    iso2.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch(mut iso2, Request.new("POST", "/", "500"), 1000, ttl_put_handler).response.body == "written"
+    assert dispatch(mut iso2, Request.new("POST", "/", "1"), 1100, cas_probe_handler).response.body == "swapped:z"
+    assert dispatch(mut iso2, Request.new("GET", "/", "k"), 1499, kv_probe_handler).response.body == "z"
+    assert dispatch(mut iso2, Request.new("GET", "/", "k"), 1500, kv_probe_handler).response.status == 403
+    // Unconditional put clears TTL.
+    let iso3 = Isolate.new("ttl-put", grants)
+    iso3.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch(mut iso3, Request.new("POST", "/", "500"), 1000, ttl_put_handler).response.body == "written"
+    assert dispatch(mut iso3, Request.new("POST", "/", "w"), 1100, kv_value_handler).response.status == 200
+    assert dispatch(mut iso3, Request.new("GET", "/", "k"), 99999, kv_probe_handler).response.body == "w"
+}
+
+test "ttl refuses zero and over-cap, expiry is never resurrected by rollback" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso = Isolate.new("ttl-bad", grants)
+    iso.with_scope(Scope.none().kv_prefix(""))
+    let zero = dispatch(mut iso, Request.new("POST", "/", "0"), 0, ttl_put_handler)
+    assert zero.response.status == 403
+    assert zero.denied == 1
+    let huge = dispatch(mut iso, Request.new("POST", "/", "2592000001"), 0, ttl_put_handler)
+    assert huge.response.status == 403
+    assert huge.denied == 1
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 0, versioned_handler).response.body == "absent"
+    // Entry expires while idle; a later 5xx rollback must not
+    // resurrect it.
+    assert dispatch(mut iso, Request.new("POST", "/", "100"), 0, ttl_put_handler).response.body == "written"
+    let failed = dispatch(mut iso, Request.new("POST", "/", ""), 200, fail_after_put_handler)
+    assert failed.response.status == 500
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 201, versioned_handler).response.body == "absent"
+    // Entry that expires during a successful request does not commit.
+    let iso2 = Isolate.new("ttl-mid", grants)
+    iso2.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch(mut iso2, Request.new("POST", "/", ""), 0, ttl_observe_handler).response.status == 200
+    assert dispatch(mut iso2, Request.new("GET", "/", "k"), 160, versioned_handler).response.body == "absent"
+}
+
+test "delete advances revision so versions are never reused" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso = Isolate.new("del", grants)
+    iso.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch(mut iso, Request.new("POST", "/", "a"), 0, kv_value_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("POST", "/", "k"), 0, delete_handler).response.body == "deleted"
+    assert dispatch(mut iso, Request.new("POST", "/", "k"), 0, delete_handler).response.body == "absent"
+    assert dispatch(mut iso, Request.new("POST", "/", "b"), 0, kv_value_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 0, versioned_handler).response.body == "b@3"
+    // The deleted entry's version can never match again (no ABA).
+    assert dispatch(mut iso, Request.new("POST", "/", "1"), 0, cas_probe_handler).response.body == "conflict:b"
+    // Rolled-back writes do not reuse versions either.
+    let failed = dispatch(mut iso, Request.new("POST", "/", ""), 0, fail_put_k_handler)
+    assert failed.response.status == 500
+    assert !failed.committed
+    assert dispatch(mut iso, Request.new("POST", "/", "c"), 0, kv_value_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 0, versioned_handler).response.body == "c@5"
+    // Nor does evict reset the revision.
+    evict(mut iso)
+    assert dispatch(mut iso, Request.new("POST", "/", "d"), 0, kv_value_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("GET", "/", "k"), 0, versioned_handler).response.body == "d@6"
+}
+
+test "deadline passed on return is 504 with rollback, boundary still commits" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso = Isolate.new("late", grants)
+    iso.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
+    let late = dispatch(mut iso, Request.new("POST", "/", ""), 0, late_success_handler)
+    assert late.response.status == 504
+    assert late.response.body == "gateway timeout"
+    assert late.timed_out
+    assert !late.committed
+    assert !iso.is_warm()
+    // Rolled back: the counter continues from 1, and the version
+    // the late dispatch exposed (2) is not reused.
+    let next = dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler)
+    assert next.cold_start
+    assert next.response.body == "2"
+    assert dispatch(mut iso, Request.new("GET", "/", "count"), 0, versioned_handler).response.body == "2@3"
+    // A late handler 5xx is also replaced by 504.
+    let late_fail = dispatch(mut iso, Request.new("POST", "/", ""), 0, late_fail_handler)
+    assert late_fail.response.status == 504
+    assert late_fail.timed_out
+    // Exactly at the deadline still commits.
+    let iso2 = Isolate.new("boundary", grants)
+    iso2.with_scope(Scope.none().kv_prefix(""))
+    let on_time = dispatch(mut iso2, Request.new("POST", "/", ""), 0, boundary_handler)
+    assert on_time.response.status == 200
+    assert on_time.committed
+    assert !on_time.timed_out
+    assert dispatch(mut iso2, Request.new("GET", "/", "count"), 0, kv_probe_handler).response.body == "7"
+}
+
+test "frame codec roundtrips request and response exactly" {
+    let req = Request.new("POST", "/x?q=1", "line1\nline2")
+    req.headers.insert("x-test", "v")
+    let frame = encode_request_frame(req) ?? ""
+    assert frame == "EDGE/1 REQ POST /x?q=1 11 1\nx-test: v\nline1\nline2"
+    let back = decode_request_frame(frame) ?? Request.new("GET", "/", "")
+    assert back.method == "POST"
+    assert back.path == "/x?q=1"
+    assert back.body == "line1\nline2"
+    assert back.headers.get_cloned("x-test") == Option.Some("v")
+    let resp_frame = encode_response_frame(Response.text(201, "hi\nthere")) ?? ""
+    assert resp_frame == "EDGE/1 RES 201 8 1\ncontent-type: text/plain; charset=utf-8\nhi\nthere"
+    let resp = decode_response_frame(resp_frame) ?? Response.text(0, "")
+    assert resp.status == 201
+    assert resp.body == "hi\nthere"
+    // Empty body and zero headers.
+    let empty = encode_request_frame(Request.new("GET", "/", "")) ?? ""
+    assert empty == "EDGE/1 REQ GET / 0 0\n"
+    let empty_back = decode_request_frame(empty) ?? Request.new("POST", "/no", "x")
+    assert empty_back.body == ""
+    assert empty_back.headers.len() == 0
+}
+
+test "frame decoder refuses malformed, truncated, and injected frames" {
+    let bad_requests = [
+        "",
+        "/legacy-path",
+        "EDGE/2 REQ GET / 0 0\n",
+        "EDGE/1 RES 200 0 0\n",
+        "EDGE/1 REQ GET / 5 0\nabc",
+        "EDGE/1 REQ GET / 1 0\nab",
+        "EDGE/1 REQ GET / 01 0\na",
+        "EDGE/1 REQ GET / -1 0\n",
+        "EDGE/1 REQ GET / 0 1\n",
+        "EDGE/1 REQ GET / 0 2\nx: 1\nx: 2\n",
+        "EDGE/1 REQ GET / 0 1\nx: a\r\nInjected: 1\n",
+        "EDGE/1 REQ GET / 0 1\nx:v\n",
+        "EDGE/1 REQ get / 0 0\n",
+        "EDGE/1 REQ GET noslash 0 0\n",
+        "EDGE/1 REQ GET / 16777217 0\n",
+        "EDGE/1 REQ GET / 0 65\n",
+        "EDGE/1  REQ GET / 0 0\n",
+        "EDGE/1 REQ GET / 0 0",
+    ]
+    for bad in bad_requests {
+        assert decode_request_frame(bad.clone()).is_none()
+    }
+    let bad_responses = [
+        "EDGE/1 REQ GET / 0 0\n",
+        "EDGE/1 RES 99 0 0\n",
+        "EDGE/1 RES 600 0 0\n",
+        "EDGE/1 RES 200 3 0\nhi",
+        "200:hello",
+    ]
+    for bad in bad_responses {
+        assert decode_response_frame(bad.clone()).is_none()
+    }
+    // Encoder refuses what the decoder would refuse.
+    let injected = Request.new("GET", "/", "")
+    injected.headers.insert("x-test", "a\r\nInjected: 1")
+    assert encode_request_frame(injected).is_none()
+    assert encode_request_frame(Request.new("get", "/", "")).is_none()
+    assert encode_request_frame(Request.new("GET", "noslash", "")).is_none()
+    assert encode_response_frame(Response.text(99, "x")).is_none()
+    assert encode_response_frame(Response.text(600, "x")).is_none()
 }
