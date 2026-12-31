@@ -1,0 +1,147 @@
+namespace bloodstack_edge
+
+priv fn echo_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+    let _ = ctx.charge(1)
+    Response.text(200, "${iso.name}:${req.method} ${req.path} ${req.body}")
+}
+
+priv fn counter_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+    let n = kv_get(mut ctx, iso, "count") ?? "0"
+    let next = (std.num.parse_u64(n) ?? 0) + 1
+    if !kv_put(mut ctx, mut iso, "count", "${next}") {
+        return Response.text(403, "kv write denied")
+    }
+    Response.text(200, "${next}")
+}
+
+priv fn scratch_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+    let seen = ctx.scratch.get_cloned("mark") ?? "clean"
+    ctx.scratch.insert("mark", req.path.clone())
+    Response.text(200, seen)
+}
+
+priv fn greedy_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+    let got = fetch_stub(mut ctx, "https://example.com/")
+    let key = secret_get(mut ctx, iso, "api-key")
+    let _ = log_line(mut ctx, "trying everything")
+    if got is .Some(_) || key is .Some(_) {
+        return Response.text(200, "granted")
+    }
+    Response.text(403, "denied")
+}
+
+test "grants mask" {
+    let g = Grants.none().with(Capability.KvRead).with(Capability.Log)
+    assert g.has(Capability.KvRead)
+    assert g.has(Capability.Log)
+    assert !g.has(Capability.Fetch)
+    assert Grants.all().has(Capability.Secret)
+    assert !Grants.none().has(Capability.KvWrite)
+}
+
+test "dispatch echoes and marks cold then warm" {
+    let iso = Isolate.new("a", Grants.all())
+    let first = dispatch(mut iso, Request.new("GET", "/hi", "x"), 100, echo_handler)
+    assert first.response.status == 200
+    assert first.response.body == "a:GET /hi x"
+    assert first.cold_start
+    let second = dispatch(mut iso, Request.new("GET", "/hi", "y"), 100, echo_handler)
+    assert !second.cold_start
+    assert iso.requests == 2
+    assert iso.cold_starts == 1
+}
+
+test "store persists within an isolate, never across isolates" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let a = Isolate.new("a", grants)
+    let b = Isolate.new("b", grants)
+    assert dispatch(mut a, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
+    assert dispatch(mut a, Request.new("POST", "/", ""), 0, counter_handler).response.body == "2"
+    assert dispatch(mut b, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
+}
+
+test "per-request scratch never leaks into the next request" {
+    let iso = Isolate.new("a", Grants.all())
+    assert dispatch(mut iso, Request.new("GET", "/one", ""), 0, scratch_handler).response.body == "clean"
+    assert dispatch(mut iso, Request.new("GET", "/two", ""), 0, scratch_handler).response.body == "clean"
+}
+
+test "capability denials are counted and degrade to 403" {
+    let iso = Isolate.new("locked", Grants.none())
+    iso.put_secret("api-key", "s3cret")
+    let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
+    assert out.response.status == 403
+    assert out.denied == 3
+    assert out.logs.len() == 0
+}
+
+test "granted capabilities reach fetch, secret, and log" {
+    let iso = Isolate.new("open", Grants.all())
+    iso.put_secret("api-key", "s3cret")
+    let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
+    assert out.response.status == 200
+    assert out.denied == 0
+    assert out.logs.len() == 1
+    assert out.ops_used == 11
+}
+
+test "kv write without grant is refused" {
+    let iso = Isolate.new("readonly", Grants.none().with(Capability.KvRead))
+    let out = dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler)
+    assert out.response.status == 403
+    assert out.denied == 1
+}
+
+test "oversized body refused before handler, oversized response replaced" {
+    let limits = Limits { max_body_bytes: 4, max_response_bytes: 4, op_budget: 100, deadline_ms: 1000 }
+    let iso = Isolate.new("small", Grants.all()).with_limits(limits)
+    let big_body = dispatch(mut iso, Request.new("POST", "/", "12345"), 0, echo_handler)
+    assert big_body.response.status == 413
+    let big_resp = dispatch(mut iso, Request.new("GET", "/longer-than-four", ""), 0, echo_handler)
+    assert big_resp.response.status == 502
+}
+
+test "op budget exhausts and charge refuses beyond it" {
+    let ctx = Context {
+        request_id: 1,
+        grants: Grants.all(),
+        started_ms: 0,
+        deadline_ms: 1000,
+        ops_left: 5,
+        scratch: Map.new<str, str>(),
+        logs: Vec.new<str>(),
+        denied: 0,
+    }
+    assert ctx.charge(5)
+    assert !ctx.charge(1)
+    assert ctx.ops_left == 0
+}
+
+test "deadline is start plus limit" {
+    let iso = Isolate.new("a", Grants.all())
+    let out = dispatch(mut iso, Request.new("GET", "/", ""), 5000, echo_handler)
+    assert out.response.status == 200
+    let ctx = Context {
+        request_id: 1,
+        grants: Grants.all(),
+        started_ms: 5000,
+        deadline_ms: 6000,
+        ops_left: 1,
+        scratch: Map.new<str, str>(),
+        logs: Vec.new<str>(),
+        denied: 0,
+    }
+    assert !ctx.expired(6000)
+    assert ctx.expired(6001)
+}
+
+test "evict forces a cold start and drops the store" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso = Isolate.new("a", grants)
+    assert dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
+    evict(mut iso)
+    let out = dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler)
+    assert out.cold_start
+    assert out.response.body == "1"
+    assert iso.cold_starts == 2
+}

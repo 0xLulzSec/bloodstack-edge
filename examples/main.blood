@@ -1,0 +1,51 @@
+namespace bloodstack_edge
+
+// Demo plus cold-start measurement: fresh isolate + first dispatch
+// (cold) against repeat dispatch on a warm isolate, timed with the
+// monotonic clock. Numbers are this machine, this build; DESIGN.md
+// explains what they do and do not prove about a wasm host.
+
+priv fn demo_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+    let _ = log_line(mut ctx, "${req.method} ${req.path}")
+    if req.path == "/count" {
+        let n = kv_get(mut ctx, iso, "count") ?? "0"
+        let next = (std.num.parse_u64(n) ?? 0) + 1
+        let _ = kv_put(mut ctx, mut iso, "count", "${next}")
+        return Response.text(200, "count=${next}")
+    }
+    Response.text(200, "hello from ${iso.name}")
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite).with(Capability.Log)
+    let iso = Isolate.new("demo", grants)
+    let first = dispatch(mut iso, Request.new("GET", "/count", ""), 0, demo_handler)
+    let second = dispatch(mut iso, Request.new("GET", "/count", ""), 0, demo_handler)
+    std.sys.Stdio.write_out("first:  ${first.response.status} ${first.response.body} cold=${first.cold_start}\n")?
+    std.sys.Stdio.write_out("second: ${second.response.status} ${second.response.body} cold=${second.cold_start}\n")?
+
+    let rounds: u64 = 20000
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0
+    let sink: u64 = 0
+    while i < rounds {
+        let fresh = Isolate.new("bench", grants)
+        let out = dispatch(mut fresh, Request.new("GET", "/count", ""), 0, demo_handler)
+        sink = sink + out.response.status
+        i = i + 1
+    }
+    let cold_ns = std.sys.Clock.now() - t0
+
+    let warm_iso = Isolate.new("bench", grants)
+    let _ = dispatch(mut warm_iso, Request.new("GET", "/count", ""), 0, demo_handler)
+    let t1 = std.sys.Clock.now()
+    let j: u64 = 0
+    while j < rounds {
+        let out = dispatch(mut warm_iso, Request.new("GET", "/count", ""), 0, demo_handler)
+        sink = sink + out.response.status
+        j = j + 1
+    }
+    let warm_ns = std.sys.Clock.now() - t1
+    std.sys.Stdio.write_out("cold isolate+dispatch: ${cold_ns / rounds} ns/op over ${rounds} rounds\n")?
+    std.sys.Stdio.write_out("warm dispatch:         ${warm_ns / rounds} ns/op over ${rounds} rounds (sink=${sink})\n")?
+}

@@ -1,0 +1,9 @@
+/// Edge isolates for Blood: per-request contexts, capability grants, and
+/// resource budgets, designed to map onto freestanding wasm32 instances.
+Package {
+    name: "bloodstack_edge"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["edge_*"] }
+    deps: []
+}

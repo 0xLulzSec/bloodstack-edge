@@ -1,0 +1,286 @@
+namespace bloodstack_edge
+
+// Edge isolate model in pure Blood.
+//
+// An Isolate is one tenant's warm instance: a grant template, a small
+// key/value store that survives across its requests, and counters.
+// Every dispatch builds a fresh Context, so per-request scratch state,
+// logs, and budget can never leak into the next request. Handlers only
+// reach the outside world through Context methods, and each method
+// checks the capability grants the host issued for that request.
+//
+// This mirrors the intended wasm32 shape (see DESIGN.md): one module
+// instance per isolate, host capabilities arriving as imports, and a
+// fresh linear-memory request frame per dispatch.
+
+/// A host capability a handler may be granted for one request.
+@derive(Copy, Eq)
+pub enum Capability {
+    KvRead
+    KvWrite
+    Fetch
+    Log
+    Secret
+}
+
+/// Bit for a capability inside a grant mask.
+pub fn Capability.bit(c: Capability) -> u64 {
+    match c {
+        Capability.KvRead => 1,
+        Capability.KvWrite => 2,
+        Capability.Fetch => 4,
+        Capability.Log => 8,
+        Capability.Secret => 16,
+    }
+}
+
+/// The set of capabilities granted to one request, as a bit mask.
+@derive(Copy, Eq)
+pub struct Grants {
+    pub mask: u64
+}
+
+pub fn Grants.none() -> Grants { Grants { mask: 0 } }
+pub fn Grants.all() -> Grants { Grants { mask: 31 } }
+
+pub fn Grants.with(g: Grants, c: Capability) -> Grants {
+    Grants { mask: g.mask | c.bit() }
+}
+
+pub fn Grants.has(g: Grants, c: Capability) -> bool {
+    (g.mask & c.bit()) != 0
+}
+
+/// Resource ceilings enforced on every dispatch.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_body_bytes: u64
+    pub max_response_bytes: u64
+    pub op_budget: u64
+    pub deadline_ms: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits { max_body_bytes: 1048576, max_response_bytes: 1048576, op_budget: 10000, deadline_ms: 1000 }
+}
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub body: str
+    pub headers: Map<str, str>
+}
+
+pub fn Request.new(method: str, path: str, body: str) -> Request {
+    Request { method: method.clone(), path: path.clone(), body: body.clone(), headers: Map.new<str, str>() }
+}
+
+pub struct Response {
+    pub status: u64
+    pub body: str
+}
+
+pub fn Response.text(status: u64, body: str) -> Response {
+    Response { status, body: body.clone() }
+}
+
+/// Per-request context. Created fresh by dispatch, dropped after it.
+/// Scratch, logs, and remaining budget live exactly one request.
+pub struct Context {
+    pub request_id: u64
+    pub grants: Grants
+    pub started_ms: u64
+    pub deadline_ms: u64
+    pub ops_left: u64
+    pub scratch: Map<str, str>
+    pub logs: Vec<str>
+    pub denied: u64
+}
+
+pub fn Context.charge(mut ctx: Context, ops: u64) -> bool {
+    if ops > ctx.ops_left {
+        ctx.ops_left = 0
+        return false
+    }
+    ctx.ops_left = ctx.ops_left - ops
+    true
+}
+
+pub fn Context.expired(ctx: Context, now_ms: u64) -> bool {
+    now_ms > ctx.deadline_ms
+}
+
+/// One tenant's warm isolate. The store persists across requests of
+/// this isolate only; a second isolate never sees it.
+pub struct Isolate {
+    pub name: str
+    pub grants: Grants
+    pub limits: Limits
+    pub store: Map<str, str>
+    pub secrets: Map<str, str>
+    pub requests: u64
+    pub cold_starts: u64
+    pub warm: bool
+}
+
+pub fn Isolate.new(name: str, grants: Grants) -> Isolate {
+    Isolate {
+        name: name.clone(),
+        grants,
+        limits: Limits.default(),
+        store: Map.new<str, str>(),
+        secrets: Map.new<str, str>(),
+        requests: 0,
+        cold_starts: 0,
+        warm: false,
+    }
+}
+
+pub fn Isolate.with_limits(iso: Isolate, limits: Limits) -> Isolate {
+    let out = iso.clone()
+    out.limits = limits
+    out
+}
+
+pub fn Isolate.put_secret(mut iso: Isolate, name: str, value: str) {
+    iso.secrets.insert(name.clone(), value.clone())
+}
+
+/// Host-side capability calls, gated on the request's grants. Each
+/// denied call is counted on the context and returns a plain refusal
+/// instead of trapping, so a handler can degrade gracefully.
+pub fn kv_get(mut ctx: Context, iso: Isolate, key: str) -> Option<str> {
+    if !ctx.grants.has(Capability.KvRead) {
+        ctx.denied = ctx.denied + 1
+        return Option.None
+    }
+    if !ctx.charge(1) { return Option.None }
+    iso.store.get_cloned(key)
+}
+
+pub fn kv_put(mut ctx: Context, mut iso: Isolate, key: str, value: str) -> bool {
+    if !ctx.grants.has(Capability.KvWrite) {
+        ctx.denied = ctx.denied + 1
+        return false
+    }
+    if !ctx.charge(1) { return false }
+    iso.store.insert(key.clone(), value.clone())
+    true
+}
+
+pub fn secret_get(mut ctx: Context, iso: Isolate, name: str) -> Option<str> {
+    if !ctx.grants.has(Capability.Secret) {
+        ctx.denied = ctx.denied + 1
+        return Option.None
+    }
+    if !ctx.charge(1) { return Option.None }
+    iso.secrets.get_cloned(name)
+}
+
+pub fn log_line(mut ctx: Context, line: str) -> bool {
+    if !ctx.grants.has(Capability.Log) {
+        ctx.denied = ctx.denied + 1
+        return false
+    }
+    ctx.logs.push(line.clone())
+    true
+}
+
+/// Outbound fetch is a host import in the wasm shape; here the gate is
+/// the real behaviour and the payload is a deterministic stub naming
+/// the URL, so tests can prove the grant check without any network.
+pub fn fetch_stub(mut ctx: Context, url: str) -> Option<str> {
+    if !ctx.grants.has(Capability.Fetch) {
+        ctx.denied = ctx.denied + 1
+        return Option.None
+    }
+    if !ctx.charge(10) { return Option.None }
+    Option.Some("fetched:${url}")
+}
+
+/// Outcome of one dispatch, including the accounting a host would log.
+pub struct Outcome {
+    pub response: Response
+    pub cold_start: bool
+    pub denied: u64
+    pub ops_used: u64
+    pub logs: Vec<str>
+}
+
+/// Run one request through an isolate. `now_ms` is the host clock
+/// reading at dispatch; the handler receives a fresh context and may
+/// only act through the gated calls above. Oversized bodies are
+/// refused before the handler runs, and oversized responses are
+/// replaced after it returns.
+pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Context, mut Isolate, Request| -> Response) -> Outcome {
+    let cold = !iso.warm
+    if cold {
+        iso.warm = true
+        iso.cold_starts = iso.cold_starts + 1
+    }
+    iso.requests = iso.requests + 1
+    let ctx = Context {
+        request_id: iso.requests,
+        grants: iso.grants,
+        started_ms: now_ms,
+        deadline_ms: now_ms + iso.limits.deadline_ms,
+        ops_left: iso.limits.op_budget,
+        scratch: Map.new<str, str>(),
+        logs: Vec.new<str>(),
+        denied: 0,
+    }
+    if req.body.len() > iso.limits.max_body_bytes {
+        return Outcome {
+            response: Response.text(413, "request body too large"),
+            cold_start: cold,
+            denied: 0,
+            ops_used: 0,
+            logs: ctx.logs.clone(),
+        }
+    }
+    let resp = handler(mut ctx, mut iso, req)
+    let final = if resp.body.len() > iso.limits.max_response_bytes {
+        Response.text(502, "response too large")
+    } else {
+        resp
+    }
+    Outcome {
+        response: final,
+        cold_start: cold,
+        denied: ctx.denied,
+        ops_used: iso.limits.op_budget - ctx.ops_left,
+        logs: ctx.logs.clone(),
+    }
+}
+
+/// Evict a warm isolate: the next dispatch is a cold start again and
+/// the store is dropped, matching instance discard after a trap.
+pub fn evict(mut iso: Isolate) {
+    iso.warm = false
+    iso.store = Map.new<str, str>()
+}
+
+/// Wasm entry point: one request in, one response out, through the
+/// same dispatch path. Blood has no mutable globals, so each call
+/// builds its isolate fresh; warm state across calls is the host's
+/// to keep and pass back in (see DESIGN.md). Returns bytes written.
+@export("edge_handle")
+pub fn edge_handle(req: [u8], mut out: [u8]) -> u64 {
+    let path = std.text.from_utf8_slice(req) ?? "/"
+    let iso = Isolate.new("wasm", Grants.all())
+    let outcome = dispatch(mut iso, Request.new("GET", path, ""), 0, wasm_handler)
+    let text = "${outcome.response.status}:${outcome.response.body}"
+    let bytes = std.bytes.of_str(text)
+    let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
+    let i: u64 = 0
+    while i < n {
+        out[i] = bytes[i]
+        i = i + 1
+    }
+    n
+}
+
+priv fn wasm_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+    let _ = ctx.charge(1)
+    Response.text(200, "hello from ${iso.name} at ${req.path}")
+}

@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_edge; not part of the library.
+Package {
+    name: "bloodstack_edge_example"
+    version: "0.1.0"
+    entry: "bloodstack_edge.main"
+    caps: [.Clock, .Stdio]
+    deps: [
+        Dep { name: "bloodstack_edge", source: .Path { path: ".." }, caps: [], allow_ffi: true }
+    ]
+}
