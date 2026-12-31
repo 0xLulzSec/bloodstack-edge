@@ -111,6 +111,9 @@ pub fn Scope.allow_secret(move s: Scope, name: str) -> Scope {
 }
 
 /// Allow KV reads under a key prefix ("" means every tenant key).
+/// A prefix is a namespace segment boundary, never a raw string
+/// prefix: "tenant-a" allows "tenant-a" and "tenant-a/..." but
+/// never the sibling namespaces "tenant-a2" or "tenant-abc".
 pub fn Scope.kv_read_prefix(move s: Scope, prefix: str) -> Scope {
     s.kv_read_prefix = prefix.clone()
     s.kv_read_scoped = true
@@ -217,6 +220,7 @@ pub struct Context {
     priv log_bytes: u64
     priv denied: u64
     priv store: Map<str, str>
+    priv store_bytes: u64
     priv versions: Map<str, u64>
     priv expires: Map<str, u64>
     priv revision: u64
@@ -295,6 +299,7 @@ pub struct Isolate {
     priv scope: Scope
     priv limits: Limits
     priv store: Map<str, str>
+    priv store_bytes: u64
     priv versions: Map<str, u64>
     priv expires: Map<str, u64>
     priv revision: u64
@@ -312,6 +317,7 @@ pub fn Isolate.new(name: str, grants: Grants) -> Isolate {
         scope: Scope.none(),
         limits: Limits.default(),
         store: Map.new<str, str>(),
+        store_bytes: 0,
         versions: Map.new<str, u64>(),
         expires: Map.new<str, u64>(),
         revision: 0,
@@ -346,9 +352,12 @@ pub fn Isolate.set_grants(mut iso: Isolate, grants: Grants) {
     iso.grants = grants
 }
 
-/// Host-side secret provisioning, capped. Returns false when refused.
+/// Host-side secret provisioning, capped. Returns false when
+/// refused. Values shorter than 8 bytes are refused: redacting a
+/// 1-7 byte "secret" would corrupt unrelated text that merely
+/// contains it, and such a value is not a secret worth gating.
 pub fn Isolate.put_secret(mut iso: Isolate, name: str, value: str) -> bool {
-    if name.len() == 0 || name.len() > 128 || value.len() > 8192 {
+    if name.len() == 0 || name.len() > 128 || value.len() < 8 || value.len() > 8192 {
         return false
     }
     if !iso.secrets.contains(name) && iso.secrets.len() >= 256 {
@@ -381,7 +390,11 @@ priv fn lower_ascii(s: str) -> str {
         }
         i = i + 1
     }
-    out.to_str() ?? ""
+    // Bytes were copied from a valid str with only ASCII case
+    // changes, so decoding cannot fail; if it ever did, returning
+    // the un-lowered original fails closed downstream (host label
+    // and hex checks accept lowercase only), never "".
+    out.to_str() ?? s.clone()
 }
 
 priv fn normalize_host(host: str) -> str {
@@ -404,18 +417,229 @@ priv fn has_control(s: str, allow_tab: bool) -> bool {
     false
 }
 
-/// Replace every known secret value in `text` with a marker, so a
-/// secret cannot leave through logs, response body, or headers even
-/// when the handler legitimately read it.
-priv fn redact(ctx: Context, text: str) -> str {
-    let out = text.clone()
+/// Secret values longest-first, so a secret that is a substring
+/// of another never leaves the longer one's remainder behind.
+priv fn secret_values(ctx: Context) -> Vec<str> {
+    let values = Vec.new<str>()
     for name in ctx.secrets.keys_view() {
         let value = ctx.secrets.get_cloned(name) ?? ""
-        if value.len() > 0 {
-            out = out.replace(value, "[redacted]")
+        if value.len() >= 8 {
+            values.push(value)
         }
     }
+    let i: u64 = 0
+    while i < values.len() {
+        let j: u64 = 0
+        while j + 1 < values.len() - i {
+            if values[j].len() < values[j + 1].len() {
+                let tmp = values[j].clone()
+                values[j] = values[j + 1].clone()
+                values[j + 1] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    values
+}
+
+/// Replace every known secret value in `text` with a marker.
+/// This is defense in depth against accidental verbatim echo in
+/// logs, response body, and headers -- not a guarantee against a
+/// handler that legitimately read a secret and deliberately
+/// encodes it (see secret_transform_leak and SECURITY.md: only
+/// grant Secret to handlers trusted with the value).
+priv fn redact(ctx: Context, text: str) -> str {
+    let out = text.clone()
+    for value in secret_values(ctx) {
+        out = out.replace(value, "[redacted]")
+    }
     out
+}
+
+priv fn ascii_only(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) >= 128 { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn reversed_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = s.len()
+    while i > 0 {
+        i = i - 1
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? "[unprintable]"
+}
+
+priv fn rot13_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 {
+            out.push_byte(97 + (b - 97 + 13) % 26)
+        } else if b >= 65 && b <= 90 {
+            out.push_byte(65 + (b - 65 + 13) % 26)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.to_str() ?? "[unprintable]"
+}
+
+priv fn hex_text(s: str, upper: bool) -> str {
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(digits.byte((b / 16).to_u64()))
+        out.push_byte(digits.byte((b % 16).to_u64()))
+        i = i + 1
+    }
+    out.to_str() ?? "[unprintable]"
+}
+
+priv fn percent_text(s: str, upper: bool) -> str {
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(37)
+        out.push_byte(digits.byte((b / 16).to_u64()))
+        out.push_byte(digits.byte((b % 16).to_u64()))
+        i = i + 1
+    }
+    out.to_str() ?? "[unprintable]"
+}
+
+priv fn base64_text(s: str, url_safe: bool, padded: bool) -> str {
+    let alphabet = if url_safe {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    } else {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b0 = s.byte(i).to_u64()
+        let has1 = i + 1 < s.len()
+        let has2 = i + 2 < s.len()
+        let b1 = if has1 { s.byte(i + 1).to_u64() } else { 0 }
+        let b2 = if has2 { s.byte(i + 2).to_u64() } else { 0 }
+        out.push_byte(alphabet.byte(b0 / 4))
+        out.push_byte(alphabet.byte((b0 % 4) * 16 + b1 / 16))
+        if has1 {
+            out.push_byte(alphabet.byte((b1 % 16) * 4 + b2 / 64))
+        } else if padded {
+            out.push_byte(61)
+        }
+        if has2 {
+            out.push_byte(alphabet.byte(b2 % 64))
+        } else if padded {
+            out.push_byte(61)
+        }
+        i = i + 3
+    }
+    out.to_str() ?? "[unprintable]"
+}
+
+/// `text` with common separator bytes removed, so a secret
+/// drip-spelled with "-", ".", " ", "_" etc. between characters
+/// is still recognisable. ASCII separators only; all other bytes
+/// (including multi-byte UTF-8) pass through untouched.
+priv fn strip_separators(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != 32 && b != 45 && b != 46 && b != 95 && b != 58
+            && b != 59 && b != 44 && b != 124 && b != 47 && b != 92 {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.to_str() ?? "[unprintable]"
+}
+
+/// Whether `text` (already verbatim-redacted) still carries a
+/// recognisable transform or fragment of a known secret:
+/// any casing, reversed, rot13, hex, percent-encoding, base64 (standard and
+/// URL-safe, padded or not, including the alignment-shifted
+/// forms produced by encoding a 1-2 byte prefix in front of the
+/// secret), any 8-byte window of an ASCII secret (split-half
+/// exfiltration), or the secret/window with separators inserted
+/// between characters. Callers fail closed on true: the log line
+/// is dropped, the response is replaced with 502. Arbitrary
+/// encodings and one-character-per-response drip cannot be
+/// detected by any output scan; that residual is documented in
+/// SECURITY.md and is why Secret is a trust grant.
+priv fn secret_transform_leak(ctx: Context, text: str) -> bool {
+    if ctx.secrets.len() == 0 || text.len() < 8 {
+        return false
+    }
+    let stripped = strip_separators(text)
+    let lowered = lower_ascii(text)
+    let lowered_stripped = lower_ascii(stripped)
+    for value in secret_values(ctx) {
+        // Any casing of the secret (upper, lower, mixed) is the
+        // secret; verbatim redaction only removed the exact case.
+        if stripped.contains(value)
+            || stripped.contains(strip_separators(value))
+            || lowered.contains(lower_ascii(value))
+            || lowered_stripped.contains(lower_ascii(strip_separators(value))) {
+            return true
+        }
+        if ascii_only(value) {
+            if text.contains(reversed_ascii(value))
+                || text.contains(rot13_text(value)) {
+                return true
+            }
+            let w: u64 = 0
+            while w + 8 <= value.len() {
+                // ASCII-only secret: byte offsets are char
+                // boundaries, so this window cannot split UTF-8.
+                let window = value[w..w + 8].clone()
+                if text.contains(window) || stripped.contains(window) {
+                    return true
+                }
+                w = w + 1
+            }
+        }
+        if text.contains(hex_text(value, false))
+            || text.contains(hex_text(value, true))
+            || text.contains(percent_text(value, true))
+            || text.contains(percent_text(value, false)) {
+            return true
+        }
+        for url_safe in [false, true] {
+            for padded in [true, false] {
+                if text.contains(base64_text(value, url_safe, padded)) {
+                    return true
+                }
+            }
+            // Alignment-shifted: base64("a" + secret) and
+            // base64("aa" + secret) share a long core with the
+            // encoding of any same-length prefix + secret.
+            for prefix in ["a", "aa"] {
+                let shifted = base64_text("${prefix}${value}", url_safe, false)
+                if shifted.len() > 12 {
+                    let core = shifted[4..shifted.len() - 4].clone()
+                    if core.len() >= 8 && text.contains(core) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Escape control characters so a log line is always one printable
@@ -438,7 +662,7 @@ priv fn escape_log(line: str) -> str {
         }
         i = i + 1
     }
-    out.to_str() ?? ""
+    out.to_str() ?? "[log line dropped: invalid encoding]"
 }
 
 /// Common gate: active context, inside deadline, capability bit
@@ -464,23 +688,61 @@ priv fn context_bound(ctx: Context, iso: Isolate) -> bool {
     ctx.active && ctx.tenant == iso.name && ctx.generation == iso.generation
 }
 
-priv fn store_bytes(store: Map<str, str>) -> u64 {
-    let total: u64 = 0
-    for k in store.keys_view() {
-        let v = store.get_cloned(k) ?? ""
-        total = sat_add(total, sat_add(k.len(), v.len()))
+/// A KV key is a slash-segmented name: no control bytes, no
+/// backslash, no leading slash, no empty segment ("//"), and no
+/// "." / ".." segment, so a key can never be reinterpreted as a
+/// path traversal by a host that maps keys onto a filesystem.
+priv fn valid_kv_key(key: str) -> bool {
+    if key.len() == 0 || key.len() > 256 || key.starts_with("/")
+        || key.contains("\\") || has_control(key, false) {
+        return false
     }
-    total
+    let parts = key.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i]
+        if part == "." || part == ".." {
+            return false
+        }
+        if part.is_empty() && i + 1 != parts.len() {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// A scope prefix is "" (every key) or a valid key-shaped
+/// namespace, optionally slash-terminated. Anything else
+/// (traversal segments, backslash, "//") allows nothing.
+priv fn valid_kv_prefix(prefix: str) -> bool {
+    prefix.is_empty() || valid_kv_key(prefix)
+}
+
+/// Segment-boundary prefix match: "tenant-a" allows exactly
+/// "tenant-a" and "tenant-a/<anything>", never the sibling
+/// namespaces "tenant-a2" / "tenant-abc" a raw starts_with
+/// would wave through. "tenant-a/" allows only under it.
+priv fn kv_prefix_allows(prefix: str, key: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    if prefix.ends_with("/") {
+        return key.starts_with(prefix)
+    }
+    key == prefix || key.starts_with("${prefix}/")
 }
 
 priv fn kv_read_allowed(ctx: Context, key: str) -> bool {
     ctx.scope.unrestricted
-        || (ctx.scope.kv_read_scoped && key.starts_with(ctx.scope.kv_read_prefix))
+        || (ctx.scope.kv_read_scoped && valid_kv_prefix(ctx.scope.kv_read_prefix)
+            && kv_prefix_allows(ctx.scope.kv_read_prefix, key))
 }
 
 priv fn kv_write_allowed(ctx: Context, key: str) -> bool {
     ctx.scope.unrestricted
-        || (ctx.scope.kv_write_scoped && key.starts_with(ctx.scope.kv_write_prefix))
+        || (ctx.scope.kv_write_scoped && valid_kv_prefix(ctx.scope.kv_write_prefix)
+            && kv_prefix_allows(ctx.scope.kv_write_prefix, key))
 }
 
 /// Drop every entry whose TTL has passed at `now_ms` (an entry is
@@ -488,7 +750,9 @@ priv fn kv_write_allowed(ctx: Context, key: str) -> bool {
 /// time passage, not a handler write: dispatch sweeps the isolate
 /// before snapshotting and the context before committing, and a
 /// rollback never resurrects an entry that expired.
-priv fn purge_expired(mut store: Map<str, str>, mut versions: Map<str, u64>, mut expires: Map<str, u64>, now_ms: u64) {
+/// Returns the store bytes freed, so callers keep their cached
+/// store_bytes exact without rescanning the whole store.
+priv fn purge_expired(mut store: Map<str, str>, mut versions: Map<str, u64>, mut expires: Map<str, u64>, now_ms: u64) -> u64 {
     let dead = Vec.new<str>()
     for k in expires.keys_view() {
         let at = expires.lookup(k) ?? std.u64.MAX
@@ -496,15 +760,33 @@ priv fn purge_expired(mut store: Map<str, str>, mut versions: Map<str, u64>, mut
             dead.push(k.clone())
         }
     }
+    let freed: u64 = 0
     for k in dead {
+        let old = store.get_cloned(k.clone()) ?? ""
+        freed = sat_add(freed, sat_add(k.len(), old.len()))
         let _ = store.remove(k.clone())
         let _ = versions.remove(k.clone())
         let _ = expires.remove(k.clone())
     }
+    freed
 }
 
 priv fn purge_ctx_expired(mut ctx: Context) {
-    purge_expired(mut ctx.store, mut ctx.versions, mut ctx.expires, ctx.last_now_ms)
+    let freed = purge_expired(mut ctx.store, mut ctx.versions, mut ctx.expires, ctx.last_now_ms)
+    ctx.store_bytes = if freed > ctx.store_bytes { 0 } else { ctx.store_bytes - freed }
+}
+
+/// Insert keeping the cached byte total exact (O(1); the old
+/// code rescanned every entry on every put, so a tenant with a
+/// near-cap store forced O(store) work per 1-op charge).
+priv fn store_insert_accounted(mut ctx: Context, key: str, value: str) {
+    if ctx.store.contains(key) {
+        let old = ctx.store.get_cloned(key) ?? ""
+        ctx.store_bytes = ctx.store_bytes - old.len() + value.len()
+    } else {
+        ctx.store_bytes = sat_add(ctx.store_bytes, sat_add(key.len(), value.len()))
+    }
+    ctx.store.insert(key.clone(), value.clone())
 }
 
 /// Whether writing `value` at `key` stays inside the entry-count
@@ -516,7 +798,10 @@ priv fn kv_capacity_ok(ctx: Context, key: str, value: str) -> bool {
         return false
     }
     let old = ctx.store.get_cloned(key) ?? ""
-    let next_total = store_bytes(ctx.store) - old.len() + value.len()
+    if ctx.store_bytes < old.len() {
+        return false
+    }
+    let next_total = ctx.store_bytes - old.len() + value.len()
     if is_new {
         return sat_add(next_total, key.len()) <= ctx.limits.max_kv_bytes
     }
@@ -544,7 +829,7 @@ pub fn kv_get(mut ctx: Context, key: str) -> Option<str> {
     if !precheck(mut ctx, Capability.KvRead) {
         return Option.None
     }
-    if key.len() > 256 {
+    if !valid_kv_key(key) {
         let _ = deny(mut ctx)
         return Option.None
     }
@@ -563,7 +848,7 @@ pub fn kv_get_versioned(mut ctx: Context, key: str) -> Option<KvEntry> {
     if !precheck(mut ctx, Capability.KvRead) {
         return Option.None
     }
-    if key.len() > 256 {
+    if !valid_kv_key(key) {
         let _ = deny(mut ctx)
         return Option.None
     }
@@ -603,7 +888,7 @@ priv fn kv_put_inner(mut ctx: Context, key: str, value: str, ttl_ms: Option<u64>
     if !precheck(mut ctx, Capability.KvWrite) {
         return false
     }
-    if key.len() == 0 || key.len() > 256 || value.len() > 65536 {
+    if !valid_kv_key(key) || value.len() > 65536 {
         return deny(mut ctx)
     }
     if !kv_write_allowed(ctx, key) {
@@ -617,7 +902,7 @@ priv fn kv_put_inner(mut ctx: Context, key: str, value: str, ttl_ms: Option<u64>
     let version = next_version(mut ctx) ?? {
         return deny(mut ctx)
     }
-    ctx.store.insert(key.clone(), value.clone())
+    store_insert_accounted(mut ctx, key, value)
     ctx.versions.insert(key.clone(), version)
     if ttl_ms is .Some(ttl) {
         ctx.expires.insert(key.clone(), sat_add(ctx.last_now_ms, ttl))
@@ -641,7 +926,7 @@ pub fn kv_cas(mut ctx: Context, key: str, expected_version: u64, value: str) -> 
     if !precheck(mut ctx, Capability.KvWrite) {
         return CasOutcome.Denied
     }
-    if key.len() == 0 || key.len() > 256 || value.len() > 65536 {
+    if !valid_kv_key(key) || value.len() > 65536 {
         let _ = deny(mut ctx)
         return CasOutcome.Denied
     }
@@ -669,7 +954,7 @@ pub fn kv_cas(mut ctx: Context, key: str, expected_version: u64, value: str) -> 
         let _ = deny(mut ctx)
         return CasOutcome.Denied
     }
-    ctx.store.insert(key.clone(), value.clone())
+    store_insert_accounted(mut ctx, key, value)
     ctx.versions.insert(key.clone(), version)
     CasOutcome.Swapped
 }
@@ -690,7 +975,7 @@ pub fn kv_increment(mut ctx: Context, key: str, delta: i64) -> Option<u64> {
         let _ = deny(mut ctx)
         return Option.None
     }
-    if key.len() == 0 || key.len() > 256 {
+    if !valid_kv_key(key) {
         let _ = deny(mut ctx)
         return Option.None
     }
@@ -742,7 +1027,7 @@ pub fn kv_increment(mut ctx: Context, key: str, delta: i64) -> Option<u64> {
         let _ = deny(mut ctx)
         return Option.None
     }
-    ctx.store.insert(key.clone(), text)
+    store_insert_accounted(mut ctx, key, text)
     ctx.versions.insert(key.clone(), version)
     Option.Some(next)
 }
@@ -755,7 +1040,7 @@ pub fn kv_delete(mut ctx: Context, key: str) -> bool {
     if !precheck(mut ctx, Capability.KvWrite) {
         return false
     }
-    if key.len() == 0 || key.len() > 256 {
+    if !valid_kv_key(key) {
         return deny(mut ctx)
     }
     if !kv_write_allowed(ctx, key) {
@@ -770,6 +1055,9 @@ pub fn kv_delete(mut ctx: Context, key: str) -> bool {
         return deny(mut ctx)
     }
     let _ = version
+    let old_value = ctx.store.get_cloned(key) ?? ""
+    let freed = sat_add(key.len(), old_value.len())
+    ctx.store_bytes = if freed > ctx.store_bytes { 0 } else { ctx.store_bytes - freed }
     let _ = ctx.store.remove(key.clone())
     let _ = ctx.versions.remove(key.clone())
     let _ = ctx.expires.remove(key.clone())
@@ -796,12 +1084,24 @@ pub fn log_line(mut ctx: Context, line: str) -> bool {
     if !precheck(mut ctx, Capability.Log) {
         return false
     }
-    if line.len() > 4096 || sat_add(ctx.log_bytes, line.len()) > ctx.limits.max_log_bytes {
+    if line.len() > 4096 {
         return deny(mut ctx)
     }
-    if !ctx.charge(sat_add(1, line.len() / 256)) { return false }
-    let safe = escape_log(redact(ctx, line))
-    ctx.log_bytes = sat_add(ctx.log_bytes, line.len())
+    // Redaction scans every secret over the line; charge for that
+    // work up front so many secrets cannot multiply free CPU.
+    let redact_cost = ctx.secrets.len() * (1 + line.len() / 1024)
+    if !ctx.charge(sat_add(sat_add(1, line.len() / 256), redact_cost)) { return false }
+    let redacted = redact(ctx, line)
+    if secret_transform_leak(ctx, redacted) {
+        return deny(mut ctx)
+    }
+    let safe = escape_log(redacted)
+    // The cap applies to the line as stored (after redaction and
+    // escaping, which can double its length), not the raw input.
+    if sat_add(ctx.log_bytes, safe.len()) > ctx.limits.max_log_bytes {
+        return deny(mut ctx)
+    }
+    ctx.log_bytes = sat_add(ctx.log_bytes, safe.len())
     ctx.logs.push(safe)
     true
 }
@@ -811,11 +1111,18 @@ pub fn log_line(mut ctx: Context, line: str) -> bool {
 /// translated, NAT64, 6to4). Loopback, private, CGNAT, link-local
 /// (incl. cloud metadata), benchmarking, documentation-adjacent
 /// 192.0.0.0/24, multicast, and reserved space are not public.
-priv fn ipv4_public(a: u64, b: u64) -> bool {
+priv fn ipv4_public(a: u64, b: u64, c: u64) -> bool {
     !(a == 0 || a == 10 || a == 127 || a >= 224
         || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31)
         || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127)
-        || (a == 198 && (b == 18 || b == 19)) || (a == 192 && b == 0))
+        || (a == 198 && (b == 18 || b == 19)) || (a == 192 && b == 0)
+        // Documentation TEST-NET-1/2/3 (192.0.2.0/24,
+        // 198.51.100.0/24, 203.0.113.0/24) and the deprecated
+        // 6to4 relay anycast block are not public targets.
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || (a == 192 && b == 88 && c == 99))
 }
 
 priv fn hex_digit_value(b: u8) -> Option<u64> {
@@ -920,32 +1227,44 @@ priv fn ipv6_public(g: Vec<u64>) -> bool {
     if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
         && g[4] == 0 && g[5] == 0 {
         if g[6] == 0 && g[7] <= 1 { return false }
-        return ipv4_public(g[6] / 256, g[6] % 256)
+        return ipv4_public(g[6] / 256, g[6] % 256, g[7] / 256)
     }
     // IPv4-mapped ::ffff:a.b.c.d.
     if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
         && g[4] == 0 && g[5] == 65535 {
-        return ipv4_public(g[6] / 256, g[6] % 256)
+        return ipv4_public(g[6] / 256, g[6] % 256, g[7] / 256)
     }
     // IPv4-translated ::ffff:0:a.b.c.d.
     if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
         && g[4] == 65535 && g[5] == 0 {
-        return ipv4_public(g[6] / 256, g[6] % 256)
+        return ipv4_public(g[6] / 256, g[6] % 256, g[7] / 256)
     }
-    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48.
-    if g[0] == 100 && g[1] == 65435
-        && (g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0
-            || g[2] == 1) {
-        return ipv4_public(g[6] / 256, g[6] % 256)
+    // NAT64 well-known 64:ff9b::/96 embeds the IPv4 in the last
+    // 32 bits. Local-use 64:ff9b:1::/48 embeds it RFC 6052-style
+    // starting at bit 48 (group 3 holds the first two octets), so
+    // checking the last groups there would let a public-looking
+    // suffix smuggle a metadata payload: 64:ff9b:1:a9fe:a9:fe00:808:808.
+    if g[0] == 100 && g[1] == 65435 && g[2] == 0
+        && g[3] == 0 && g[4] == 0 && g[5] == 0 {
+        return ipv4_public(g[6] / 256, g[6] % 256, g[7] / 256)
+    }
+    if g[0] == 100 && g[1] == 65435 && g[2] == 1 {
+        return ipv4_public(g[3] / 256, g[3] % 256, g[4] % 256)
     }
     // 6to4 2002::/16 embeds the IPv4 relay in groups 1-2.
     if g[0] == 8194 {
-        return ipv4_public(g[1] / 256, g[1] % 256)
+        return ipv4_public(g[1] / 256, g[1] % 256, g[2] / 256)
     }
     // Teredo 2001:0000::/32 embeds obfuscated IPv4; refuse whole.
     if g[0] == 8193 && g[1] == 0 { return false }
-    // Documentation 2001:db8::/32 and discard 100::/64.
+    // Documentation 2001:db8::/32 and 3fff::/20, benchmarking
+    // 2001:2::/48, ORCHID 2001:20::/28, SRv6 SIDs 5f00::/16,
+    // and discard 100::/64 are not public fetch targets.
     if g[0] == 8193 && g[1] == 3512 { return false }
+    if g[0] & 65520 == 16368 { return false }
+    if g[0] == 8193 && g[1] == 2 { return false }
+    if g[0] == 8193 && g[1] & 65520 == 32 { return false }
+    if g[0] == 24320 { return false }
     if g[0] == 256 && g[1] == 0 && g[2] == 0 && g[3] == 0 {
         return false
     }
@@ -1073,7 +1392,13 @@ priv fn fetch_host(url: str) -> Option<str> {
         || host.contains("..") || host.contains(".-") || host.contains("-.") {
         return Option.None
     }
+    // Any "localhost" label anywhere (localhost.evil.com,
+    // evil.localhost.com) and mDNS ".local" names refuse: some
+    // resolvers/search-domain setups treat them as loopback or
+    // link-local regardless of the registrable domain.
     if host == "localhost" || host.ends_with(".localhost")
+        || host.starts_with("localhost.") || host.contains(".localhost.")
+        || host.ends_with(".local")
         || host == "metadata.google.internal" || host == "metadata"
         || host == "instance-data" || host.ends_with(".internal") {
         return Option.None
@@ -1116,7 +1441,7 @@ priv fn fetch_host(url: str) -> Option<str> {
             }
             octets.push(n)
         }
-        if !ipv4_public(octets[0], octets[1]) {
+        if !ipv4_public(octets[0], octets[1], octets[2]) {
             return Option.None
         }
     }
@@ -1141,6 +1466,130 @@ pub fn fetch_stub(mut ctx: Context, url: str) -> Option<str> {
     }
     if !ctx.charge(10) { return Option.None }
     Option.Some("fetched:${host}")
+}
+
+
+/// RFC 9110 token characters only. A header name with "@", "/",
+/// non-ASCII, or any other byte is refused, never normalised
+/// into a different header downstream.
+priv fn valid_header_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+        // ! # $ % & ' * + - . ^ _ ` | ~
+        let tchar = b == 33 || b == 35 || b == 36 || b == 37
+            || b == 38 || b == 39 || b == 42 || b == 43 || b == 45
+            || b == 46 || b == 94 || b == 95 || b == 96 || b == 124
+            || b == 126
+        if !alnum && !tchar {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Header values: visible ASCII / obs-text / interior tab only,
+/// never leading or trailing space/tab (obs-fold and trimming
+/// ambiguity are how smuggled headers hide), never controls.
+priv fn valid_header_value(value: str) -> bool {
+    if value.starts_with(" ") || value.starts_with("\t")
+        || value.ends_with(" ") || value.ends_with("\t") {
+        return false
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 127 || (b < 32 && b != 9) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Hop-by-hop and framing headers a handler (or a framed peer)
+/// may never set: the host owns message framing, so a handler
+/// Content-Length / Transfer-Encoding / Connection that disagrees
+/// with the body the host serialises is request/response
+/// smuggling and cache poisoning, not metadata. `name` must
+/// already be lowercased.
+priv fn forbidden_framing_header(name: str) -> bool {
+    name == "content-length" || name == "transfer-encoding"
+        || name == "connection" || name == "keep-alive"
+        || name == "proxy-connection" || name == "te"
+        || name == "trailer" || name == "trailers"
+        || name == "upgrade" || name == "proxy-authorization"
+        || name == "proxy-authenticate"
+}
+
+priv fn valid_header_pair(name: str, value: str) -> bool {
+    valid_header_name(name) && valid_header_value(value)
+        && !forbidden_framing_header(lower_ascii(name))
+}
+
+/// "Content-Length" + "content-length" are two Map entries but
+/// one header on the wire; any case-variant duplicate refuses.
+priv fn headers_have_case_duplicate(headers: Map<str, str>) -> bool {
+    let seen = Vec.new<str>()
+    for k in headers.keys_view() {
+        let lower = lower_ascii(k)
+        if seen.contains(lower) {
+            return true
+        }
+        seen.push(lower)
+    }
+    false
+}
+
+/// A request path the downstream router/cache will interpret the
+/// same way this gate does: no backslash, no "//", no "." / ".."
+/// segment, no fragment, and no percent-escape that decodes to
+/// a separator, dot, percent, space, or control (so %2e%2e,
+/// %2f, %5c, double-encoding %252e, and invalid escapes refuse
+/// instead of being normalised differently downstream).
+priv fn valid_path(path: str, max_bytes: u64) -> bool {
+    if path.len() == 0 || path.len() > max_bytes
+        || !path.starts_with("/") || has_control(path, false)
+        || path.contains(" ") || path.contains("\\")
+        || path.contains("#") || path.contains("//") {
+        return false
+    }
+    let lowered = lower_ascii(path)
+    let i: u64 = 0
+    while i < lowered.len() {
+        if lowered.byte(i) == 37 {
+            if i + 2 >= lowered.len() {
+                return false
+            }
+            let hi = hex_digit_value(lowered.byte(i + 1)) ?? {
+                return false
+            }
+            let lo = hex_digit_value(lowered.byte(i + 2)) ?? {
+                return false
+            }
+            let decoded = hi * 16 + lo
+            if decoded <= 32 || decoded == 127 || decoded == 35
+                || decoded == 37 || decoded == 46 || decoded == 47
+                || decoded == 92 {
+                return false
+            }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    for segment in path.split("/") {
+        if segment == "." || segment == ".." {
+            return false
+        }
+    }
+    true
 }
 
 // --- dispatch -----------------------------------------------------------
@@ -1172,19 +1621,16 @@ priv fn request_refusal(iso: Isolate, req: Request) -> u64 {
     if !valid_method(req.method) {
         return 405
     }
-    if req.path.len() == 0 || req.path.len() > iso.limits.max_path_bytes
-        || !req.path.starts_with("/") || has_control(req.path, false)
-        || req.path.contains(" ") {
+    if !valid_path(req.path, iso.limits.max_path_bytes) {
         return 400
     }
-    if req.headers.len() > 64 {
+    if req.headers.len() > 64 || headers_have_case_duplicate(req.headers) {
         return 400
     }
     let header_bytes: u64 = 0
     for k in req.headers.keys_view() {
         let v = req.headers.get_cloned(k) ?? ""
-        if k.len() == 0 || k.len() > 128 || has_control(k, false)
-            || k.contains(" ") || k.contains(":") || has_control(v, true) {
+        if !valid_header_pair(k, v) {
             return 400
         }
         header_bytes = sat_add(header_bytes, sat_add(k.len(), v.len()))
@@ -1219,6 +1665,22 @@ priv fn refusal_body(status: u64) -> str {
 /// strict: returning with observed time exactly at the deadline
 /// still commits.
 pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Context, Request| -> Response) -> Outcome {
+    dispatch_inner(mut iso, req, now_ms, handler, zero_clock, false)
+}
+
+/// Like dispatch, but the host clock is read again after the
+/// handler returns, so a CPU-bound handler that never calls
+/// Context.observe_time still cannot commit past its deadline:
+/// returning after the deadline answers 504 with rollback.
+/// Hard preemption of a handler that never returns remains the
+/// wasm host's job (fuel/epoch, DESIGN.md).
+pub fn dispatch_clock(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Context, Request| -> Response, clock: || -> u64) -> Outcome {
+    dispatch_inner(mut iso, req, now_ms, handler, clock, true)
+}
+
+priv fn zero_clock() -> u64 { 0 }
+
+priv fn dispatch_inner(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Context, Request| -> Response, clock: || -> u64, use_clock: bool) -> Outcome {
     iso.requests = sat_inc(iso.requests)
     let refusal = request_refusal(iso, req)
     if refusal != 0 {
@@ -1236,7 +1698,8 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
     // Expiry sweep is host maintenance at dispatch time, before the
     // snapshot: entries that expired while idle are gone for this
     // request and no rollback below can resurrect them.
-    purge_expired(mut iso.store, mut iso.versions, mut iso.expires, now_ms)
+    let freed = purge_expired(mut iso.store, mut iso.versions, mut iso.expires, now_ms)
+    iso.store_bytes = if freed > iso.store_bytes { 0 } else { iso.store_bytes - freed }
     let cold = !iso.warm
     if cold {
         iso.cold_starts = sat_inc(iso.cold_starts)
@@ -1258,34 +1721,65 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
         log_bytes: 0,
         denied: 0,
         store: iso.store.clone(),
+        store_bytes: iso.store_bytes,
         versions: iso.versions.clone(),
         expires: iso.expires.clone(),
         revision: iso.revision,
         secrets: iso.secrets.clone(),
         active: true,
     }
+    let method = req.method.clone()
     let resp = handler(mut ctx, req)
+    if use_clock {
+        ctx.observe_time(clock())
+    }
     let bound = context_bound(ctx, iso)
     ctx.active = false
-    // Redact secrets from anything leaving, then validate framing.
-    resp.body = redact(ctx, resp.body)
+    // Charge the redaction scan (secrets x output) before doing
+    // it: a handler that already spent its budget does not get a
+    // free O(secrets x body) scan, and an unscanned body is never
+    // shipped -- the response is replaced instead.
     let header_bytes: u64 = 0
-    let headers_ok: bool = true
+    for k in resp.headers.keys_view() {
+        let v = resp.headers.get_cloned(k) ?? ""
+        header_bytes = sat_add(header_bytes, sat_add(k.len(), v.len()))
+    }
+    let redact_cost = ctx.secrets.len()
+        * (1 + sat_add(resp.body.len(), header_bytes) / 1024)
+    let redact_affordable = redact_cost <= ctx.ops_left
+    if redact_affordable {
+        ctx.ops_left = ctx.ops_left - redact_cost
+    }
+    let leak: bool = false
+    if redact_affordable {
+        resp.body = redact(ctx, resp.body)
+        if secret_transform_leak(ctx, resp.body) {
+            leak = true
+        }
+    }
+    let headers_ok: bool = resp.headers.len() <= 64
+        && !headers_have_case_duplicate(resp.headers)
     let safe_headers = Map.new<str, str>()
     for k in resp.headers.keys_view() {
         let v = resp.headers.get_cloned(k) ?? ""
-        // A secret in the header *name* leaks exactly like one in
-        // the value: redact the name too, and treat a name that
-        // needed redaction as invalid framing so the whole
-        // response is replaced rather than shipped renamed.
-        let safe_k = redact(ctx, k)
-        if k.len() == 0 || k.len() > 128 || has_control(k, false)
-            || k.contains(" ") || k.contains(":") || has_control(v, true)
-            || safe_k != k {
+        if !valid_header_pair(k, v) {
             headers_ok = false
         }
-        header_bytes = sat_add(header_bytes, sat_add(k.len(), v.len()))
-        safe_headers.insert(safe_k, redact(ctx, v))
+        if redact_affordable {
+            // A secret in the header *name* leaks exactly like
+            // one in the value: redact both, treat a name that
+            // needed redaction as invalid framing, and treat a
+            // transformed secret in either as a leak. The whole
+            // response is replaced rather than shipped renamed.
+            let safe_k = redact(ctx, k)
+            let safe_v = redact(ctx, v)
+            if safe_k != k || secret_transform_leak(ctx, safe_k)
+                || secret_transform_leak(ctx, safe_v) {
+                headers_ok = false
+                leak = true
+            }
+            safe_headers.insert(safe_k, safe_v)
+        }
     }
     resp.headers = safe_headers
     let ops_used = if ctx.ops_left > iso.limits.op_budget {
@@ -1293,9 +1787,16 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
     } else {
         iso.limits.op_budget - ctx.ops_left
     }
+    // 1xx, 204, and 304 carry no body; neither does a HEAD
+    // response. A handler body there is framing the host would
+    // have to silently drop or mis-serialise, so it refuses.
+    let body_forbidden = resp.status < 200 || resp.status == 204
+        || resp.status == 304 || method == "HEAD"
     let invalid = resp.status < 100 || resp.status > 599 || !headers_ok
+        || leak || !redact_affordable
         || header_bytes > iso.limits.max_header_bytes
         || resp.body.len() > iso.limits.max_response_bytes
+        || (body_forbidden && resp.body.len() > 0)
     let timed_out = ctx.last_now_ms > ctx.deadline_ms
     if timed_out || invalid || resp.status >= 500 {
         // Roll back: store keeps its pre-dispatch state, isolate
@@ -1333,6 +1834,7 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
         // advanced past their TTL) do not commit.
         purge_ctx_expired(mut ctx)
         iso.store = ctx.store.clone()
+        iso.store_bytes = ctx.store_bytes
         iso.versions = ctx.versions.clone()
         iso.expires = ctx.expires.clone()
         iso.revision = ctx.revision
@@ -1359,6 +1861,7 @@ pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Conte
 pub fn evict(mut iso: Isolate) {
     iso.warm = false
     iso.store = Map.new<str, str>()
+    iso.store_bytes = 0
     iso.versions = Map.new<str, u64>()
     iso.expires = Map.new<str, u64>()
     iso.secrets = Map.new<str, str>()
@@ -1430,18 +1933,12 @@ priv fn valid_frame_method(method: str) -> bool {
 }
 
 priv fn valid_frame_path(path: str) -> bool {
-    path.len() > 0 && path.len() <= 4096 && path.starts_with("/")
-        && !has_control(path, false) && !path.contains(" ")
-}
-
-priv fn valid_header_pair(name: str, value: str) -> bool {
-    name.len() > 0 && name.len() <= 128 && !has_control(name, false)
-        && !name.contains(" ") && !name.contains(":")
-        && !has_control(value, true)
+    valid_path(path, 4096)
 }
 
 priv fn encode_frame(first_line: str, headers: Map<str, str>, body: str) -> Option<str> {
-    if body.len() > 16777216 || headers.len() > 64 {
+    if body.len() > 16777216 || headers.len() > 64
+        || headers_have_case_duplicate(headers) {
         return Option.None
     }
     let out = "${first_line} ${body.len()} ${headers.len()}\n"
@@ -1501,8 +1998,14 @@ priv fn decode_frame(text: str, kind: str, tokens: u64) -> Option<FrameParts> {
         }
         let name = line[..sep].clone()
         let value = line[sep + 2..].clone()
-        if !valid_header_pair(name, value) || headers.contains(name) {
+        if !valid_header_pair(name, value) || headers.contains(name)
+            || headers_have_case_duplicate(headers) {
             return Option.None
+        }
+        for existing in headers.keys_view() {
+            if lower_ascii(existing) == lower_ascii(name) {
+                return Option.None
+            }
         }
         headers.insert(name, value)
         pos = end + 1

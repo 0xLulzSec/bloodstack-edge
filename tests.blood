@@ -283,7 +283,7 @@ test "per-request scratch never leaks into the next request and is capped" {
 test "capability denials are counted and degrade to 403" {
     let iso = Isolate.new("locked", Grants.none())
     iso.with_scope(Scope.unrestricted())
-    assert iso.put_secret("api-key", "s3cret")
+    assert iso.put_secret("api-key", "s3cret-value")
     let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
     assert out.response.status == 403
     assert out.denied == 3
@@ -297,7 +297,7 @@ test "capability denials are counted and degrade to 403" {
 
 test "grant bits without scope still deny fetch and secret" {
     let iso = Isolate.new("unscoped", Grants.all())
-    assert iso.put_secret("api-key", "s3cret")
+    assert iso.put_secret("api-key", "s3cret-value")
     let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
     assert out.response.status == 403
     assert out.denied == 2
@@ -307,13 +307,15 @@ test "grant bits without scope still deny fetch and secret" {
 test "granted and scoped capabilities reach fetch, secret, and log" {
     let iso = Isolate.new("open", Grants.all())
     iso.with_scope(Scope.none().allow_fetch("example.com").allow_secret("api-key"))
-    assert iso.put_secret("api-key", "s3cret")
+    assert iso.put_secret("api-key", "s3cret-value")
     let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
     assert out.response.status == 200
     assert out.denied == 0
     assert out.logs.len() == 1
     // fetch 10 + secret 1 + log 1 (log lines are charged now)
-    assert out.ops_used == 12
+    // fetch 10 + secret 1 + log 1 + log redaction scan 1 +
+    // dispatch redaction scan 1: redaction work is charged.
+    assert out.ops_used == 14
 }
 
 test "kv write without grant is refused" {
@@ -327,7 +329,7 @@ test "kv write without grant is refused" {
 test "scope restricts fetch host, secret name, and kv prefix" {
     let iso = Isolate.new("scoped", Grants.all())
     iso.with_scope(Scope.none().allow_fetch("api.example.com").allow_secret("other").kv_prefix("app/"))
-    assert iso.put_secret("api-key", "s3cret")
+    assert iso.put_secret("api-key", "s3cret-value")
     assert dispatch(mut iso, Request.new("POST", "/", "https://evil.example.com/"), 0, fetch_probe_handler).response.status == 403
     assert dispatch(mut iso, Request.new("POST", "/", "https://api.example.com/x"), 0, fetch_probe_handler).response.status == 200
     let wrong_secret = dispatch(mut iso, Request.new("POST", "/", "api-key"), 0, secret_probe_handler)
@@ -442,7 +444,7 @@ test "evict forces a cold start, drops store and secrets, advances generation" {
     let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite).with(Capability.Secret)
     let iso = Isolate.new("a", grants)
     iso.with_scope(Scope.none().kv_prefix("").allow_secret("api-key"))
-    assert iso.put_secret("api-key", "s3cret")
+    assert iso.put_secret("api-key", "s3cret-value")
     assert dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
     assert dispatch(mut iso, Request.new("GET", "/", ""), 0, secret_only_handler).response.status == 200
     let generation_before = iso.generation()
@@ -459,7 +461,7 @@ test "evict forces a cold start, drops store and secrets, advances generation" {
 test "secrets never cross tenants" {
     let a = Isolate.new("a", Grants.all())
     a.with_scope(Scope.none().allow_secret("api-key"))
-    assert a.put_secret("api-key", "s3cret")
+    assert a.put_secret("api-key", "s3cret-value")
     let b = Isolate.new("b", Grants.all())
     b.with_scope(Scope.none().allow_secret("api-key"))
     assert dispatch(mut a, Request.new("GET", "/", ""), 0, secret_only_handler).response.status == 200
@@ -803,4 +805,250 @@ test "frame decoder refuses malformed, truncated, and injected frames" {
     assert encode_request_frame(Request.new("GET", "noslash", "")).is_none()
     assert encode_response_frame(Response.text(99, "x")).is_none()
     assert encode_response_frame(Response.text(600, "x")).is_none()
+}
+
+// --- audit regression handlers (2026-12-31) ---------------------------
+
+priv fn body_echo_handler(mut ctx: Context, req: Request) -> Response {
+    let _ = ctx.charge(1)
+    Response.text(200, req.body.clone())
+}
+
+priv fn log_body_handler(mut ctx: Context, req: Request) -> Response {
+    if log_line(mut ctx, req.body.clone()) {
+        return Response.text(200, "logged")
+    }
+    Response.text(200, "dropped")
+}
+
+priv fn header_body_handler(mut ctx: Context, req: Request) -> Response {
+    let resp = Response.text(200, "ok")
+    resp.headers.insert("x-note", req.body.clone())
+    resp
+}
+
+priv fn smuggle_handler(mut ctx: Context, req: Request) -> Response {
+    let _ = ctx.charge(1)
+    if req.path == "/cl" {
+        let resp = Response.text(200, "tenant-data")
+        resp.headers.insert("content-length", "0")
+        return resp
+    }
+    if req.path == "/te" {
+        let resp = Response.text(200, "tenant-data")
+        resp.headers.insert("transfer-encoding", "chunked")
+        return resp
+    }
+    if req.path == "/dup" {
+        let resp = Response.text(200, "ok")
+        resp.headers.insert("X-Test", "1")
+        resp.headers.insert("x-test", "2")
+        return resp
+    }
+    if req.path == "/fold" {
+        let resp = Response.text(200, "ok")
+        resp.headers.insert("x-test", " folded")
+        return resp
+    }
+    if req.path == "/badname" {
+        let resp = Response.text(200, "ok")
+        resp.headers.insert("x@test", "1")
+        return resp
+    }
+    if req.path == "/204" {
+        return Response.text(204, "not-empty")
+    }
+    if req.path == "/304" {
+        return Response.text(304, "not-empty")
+    }
+    if req.path == "/101" {
+        return Response.text(101, "switching")
+    }
+    let resp = Response.text(200, "ok")
+    resp.headers.insert("x-custom", "fine")
+    resp.headers.insert("set-cookie", "sid=abc; HttpOnly")
+    resp.headers.insert("cache-control", "no-store")
+    resp
+}
+
+priv fn kv_cap_script_handler(mut ctx: Context, req: Request) -> Response {
+    let a = kv_put(mut ctx, "k", "12345678")
+    let b = kv_delete(mut ctx, "k")
+    let c = kv_put(mut ctx, "k", "123456789")
+    let d = kv_put(mut ctx, "k2", "x")
+    Response.text(200, "${a}:${b}:${c}:${d}")
+}
+
+priv fn late_clock() -> u64 { 999999 }
+priv fn on_time_clock() -> u64 { 0 }
+
+test "EDGE-01 ssrf documentation ranges, localhost labels, nat64 local-use embedding" {
+    let iso = Isolate.new("fetcher2", Grants.all())
+    iso.with_scope(Scope.unrestricted())
+    let blocked = [
+        "https://192.0.2.1/",
+        "https://198.51.100.1/",
+        "https://203.0.113.1/",
+        "https://[2001:db8::1]/",
+        "https://[3fff::1]/",
+        "https://localhost.evil.com/",
+        "https://evil.localhost.com/",
+        "https://a.localhost.evil.com/",
+        "https://printer.local/",
+        // NAT64 local-use /48: metadata embedded at bit 48, a
+        // public-looking suffix must not smuggle it through.
+        "https://[64:ff9b:1:a9fe:a9:fe00:808:808]/",
+        "https://[64:ff9b:1:7f00:1:100::]/",
+        "https://[2002:c000:201::]/",
+        "https://[::ffff:198.51.100.1]/",
+    ]
+    for url in blocked {
+        let out = dispatch(mut iso, Request.new("POST", "/", url.clone()), 0, fetch_probe_handler)
+        assert out.response.status == 403
+    }
+    // Positive edges: public NAT64 local-use embedding and a
+    // public address next to a documentation range still pass.
+    assert dispatch(mut iso, Request.new("POST", "/", "https://[64:ff9b:1:808:8:800::]/"), 0, fetch_probe_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("POST", "/", "https://198.51.101.1/"), 0, fetch_probe_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("POST", "/", "https://203.0.114.1/"), 0, fetch_probe_handler).response.status == 200
+}
+
+test "EDGE-02 transformed, cased, split, and encoded secrets never leave" {
+    let iso = Isolate.new("leak", Grants.all())
+    iso.with_scope(Scope.none().allow_secret("api-key"))
+    assert iso.put_secret("api-key", "s3cret-value-1234")
+    // Short secrets are refused at provisioning, not redacted
+    // into corruption of unrelated text.
+    assert !iso.put_secret("short", "x")
+    assert !iso.put_secret("short", "1234567")
+    assert iso.put_secret("eight", "12345678")
+    let leaks = [
+        "S3CRET-VALUE-1234",
+        "4321-eulav-terc3s",
+        "f3perg-inyhr-1234",
+        "czNjcmV0LXZhbHVlLTEyMzQ=",
+        "czNjcmV0LXZhbHVlLTEyMzQ",
+        "eHMzY3JldC12YWx1ZS0xMjM0",
+        "7333637265742d76616c75652d31323334",
+        "%73%33%63%72%65%74%2D%76%61%6C%75%65%2D%31%32%33%34",
+        "s3cret-v",
+        "alue-1234",
+        "s-3-c-r-e-t-v-a-l-u-e-1-2-3-4",
+    ]
+    for leak in leaks {
+        let out = dispatch(mut iso, Request.new("POST", "/", leak.clone()), 0, body_echo_handler)
+        assert out.response.status == 502
+        assert !out.response.body.contains(leak)
+        let headed = dispatch(mut iso, Request.new("POST", "/", leak.clone()), 0, header_body_handler)
+        assert headed.response.status == 502
+        let logged = dispatch(mut iso, Request.new("POST", "/", leak.clone()), 0, log_body_handler)
+        assert logged.response.body == "dropped"
+        assert logged.logs.len() == 0
+    }
+    // Verbatim echo is still redacted in place, clean text passes.
+    let verbatim = dispatch(mut iso, Request.new("POST", "/", "key=s3cret-value-1234"), 0, body_echo_handler)
+    assert verbatim.response.status == 200
+    assert verbatim.response.body == "key=[redacted]"
+    let clean = dispatch(mut iso, Request.new("POST", "/", "hello tenant"), 0, body_echo_handler)
+    assert clean.response.status == 200
+    assert clean.response.body == "hello tenant"
+    // A secret that is a substring of another: longest wins, no
+    // remainder of the longer secret survives.
+    let iso2 = Isolate.new("leak2", Grants.all())
+    assert iso2.put_secret("a", "abcdefgh")
+    assert iso2.put_secret("b", "abcdefghij")
+    let both = dispatch(mut iso2, Request.new("POST", "/", "abcdefghij"), 0, body_echo_handler)
+    assert both.response.body == "[redacted]"
+}
+
+test "EDGE-03 kv prefix is a segment boundary, sibling namespaces denied" {
+    let iso = Isolate.new("kvscope", Grants.all())
+    iso.with_scope(Scope.none().kv_prefix("tenant-a"))
+    assert dispatch(mut iso, Request.new("PUT", "/", "tenant-a2/secret"), 0, kv_probe_handler).response.status == 403
+    assert dispatch(mut iso, Request.new("PUT", "/", "tenant-abc"), 0, kv_probe_handler).response.status == 403
+    assert dispatch(mut iso, Request.new("PUT", "/", "tenant-a/../tenant-b/secret"), 0, kv_probe_handler).response.status == 403
+    assert dispatch(mut iso, Request.new("PUT", "/", "tenant-a//secret"), 0, kv_probe_handler).response.status == 403
+    assert dispatch(mut iso, Request.new("PUT", "/", "tenant-a"), 0, kv_probe_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("PUT", "/", "tenant-a/secret"), 0, kv_probe_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("GET", "/", "tenant-a/secret"), 0, kv_probe_handler).response.body == "v"
+    assert dispatch(mut iso, Request.new("GET", "/", "tenant-a2/secret"), 0, kv_probe_handler).response.status == 403
+    // Slash-terminated prefix allows only under it, not itself.
+    let iso2 = Isolate.new("kvscope2", Grants.all())
+    iso2.with_scope(Scope.none().kv_prefix("app/"))
+    assert dispatch(mut iso2, Request.new("PUT", "/", "app"), 0, kv_probe_handler).response.status == 403
+    assert dispatch(mut iso2, Request.new("PUT", "/", "apple"), 0, kv_probe_handler).response.status == 403
+    assert dispatch(mut iso2, Request.new("PUT", "/", "app/key"), 0, kv_probe_handler).response.status == 200
+}
+
+test "EDGE-04 framing headers, case duplicates, and body-forbidden statuses refused" {
+    let iso = Isolate.new("smuggle", Grants.all())
+    for path in ["/cl", "/te", "/dup", "/fold", "/badname", "/204", "/304", "/101"] {
+        let out = dispatch(mut iso, Request.new("GET", path.clone(), ""), 0, smuggle_handler)
+        assert out.response.status == 502
+        assert !out.response.body.contains("tenant-data")
+    }
+    // HEAD with a body refuses; ordinary headers pass.
+    assert dispatch(mut iso, Request.new("HEAD", "/", ""), 0, ping_handler).response.status == 502
+    let ok = dispatch(mut iso, Request.new("GET", "/ok", ""), 0, smuggle_handler)
+    assert ok.response.status == 200
+    assert ok.response.headers.get_cloned("x-custom") == Option.Some("fine")
+    // Request side: framing header, bad name, case duplicate,
+    // and folded value all refuse before the handler runs.
+    let iso2 = Isolate.new("smuggle-req", Grants.all())
+    let cl = Request.new("GET", "/", "")
+    cl.headers.insert("content-length", "0")
+    assert dispatch(mut iso2, cl, 0, ping_handler).response.status == 400
+    let bad = Request.new("GET", "/", "")
+    bad.headers.insert("x@test", "1")
+    assert dispatch(mut iso2, bad, 0, ping_handler).response.status == 400
+    let dup = Request.new("GET", "/", "")
+    dup.headers.insert("X-Test", "1")
+    dup.headers.insert("x-test", "2")
+    assert dispatch(mut iso2, dup, 0, ping_handler).response.status == 400
+    let fold = Request.new("GET", "/", "")
+    fold.headers.insert("x-test", " folded")
+    assert dispatch(mut iso2, fold, 0, ping_handler).response.status == 400
+    assert !iso2.is_warm()
+    // Frame codec refuses the same shapes.
+    let framed = Request.new("GET", "/", "")
+    framed.headers.insert("transfer-encoding", "chunked")
+    assert encode_request_frame(framed).is_none()
+    assert decode_request_frame("EDGE/1 REQ GET / 0 1\ncontent-length: 0\n").is_none()
+    assert decode_request_frame("EDGE/1 REQ GET / 0 2\nX-Test: 1\nx-test: 2\n").is_none()
+    assert decode_response_frame("EDGE/1 RES 200 2 1\ncontent-length: 0\nok").is_none()
+}
+
+test "EDGE-06 log cap counts escaped line, path traversal forms refused, clock deadline commits nothing late" {
+    let iso = Isolate.new("logcap", Grants.all())
+    iso.with_limits(Limits { max_body_bytes: 1048576, max_response_bytes: 1048576, op_budget: 10000, deadline_ms: 1000, max_log_bytes: 15 })
+    // 8 newlines escape to 16 stored bytes: over the 15 cap.
+    let over = dispatch(mut iso, Request.new("POST", "/", "\n\n\n\n\n\n\n\n"), 0, log_body_handler)
+    assert over.response.body == "dropped"
+    assert over.logs.len() == 0
+    let under = dispatch(mut iso, Request.new("POST", "/", "\n\n\n\n\n\n\n"), 0, log_body_handler)
+    assert under.response.body == "logged"
+    assert under.logs.len() == 1
+    // Path forms a downstream router might reinterpret refuse.
+    let iso2 = Isolate.new("paths", Grants.all())
+    for path in ["/a/../b", "/a//b", "/a/./b", "/a/%2e%2e/b", "/a/%2E%2E/b", "/a/%2f", "/a/%5c", "/%252e%252e", "/a\\b", "/a/%zz", "/a#frag"] {
+        assert dispatch(mut iso2, Request.new("GET", path.clone(), ""), 0, ping_handler).response.status == 400
+    }
+    assert dispatch(mut iso2, Request.new("GET", "/a/b?x=1", ""), 0, ping_handler).response.status == 200
+    assert dispatch(mut iso2, Request.new("GET", "/caf%C3%A9", ""), 0, ping_handler).response.status == 200
+    // Cached store byte accounting stays exact across delete.
+    let iso3 = Isolate.new("kvcap", Grants.all())
+    iso3.with_scope(Scope.none().kv_prefix(""))
+    iso3.with_limits(Limits { max_body_bytes: 1048576, max_response_bytes: 1048576, op_budget: 10000, deadline_ms: 1000, max_kv_bytes: 10 })
+    assert dispatch(mut iso3, Request.new("POST", "/", ""), 0, kv_cap_script_handler).response.body == "true:true:true:false"
+    // Host clock read after the handler: a CPU-bound handler
+    // that never observes time still cannot commit late.
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso4 = Isolate.new("clock", grants)
+    iso4.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch_clock(mut iso4, Request.new("POST", "/", ""), 0, counter_handler, on_time_clock).response.body == "1"
+    let late = dispatch_clock(mut iso4, Request.new("POST", "/", ""), 0, counter_handler, late_clock)
+    assert late.response.status == 504
+    assert late.timed_out
+    assert !late.committed
+    assert dispatch(mut iso4, Request.new("POST", "/", ""), 0, counter_handler).response.body == "2"
 }

@@ -29,6 +29,31 @@ dependencies.
   a per-request deadline. Returning after the deadline was
   observed as passed is a **504 with rollback** and a cold
   isolate; returning exactly at the deadline still commits.
+  `dispatch_clock` also reads the host clock after the handler
+  returns, so a CPU-bound handler that never observes time
+  still cannot commit late.
+- **Secret redaction (defense in depth)** — verbatim secret
+  values are redacted from logs, response body, and headers;
+  a recognisable transform (any casing, reversed, rot13, hex,
+  percent-encoding, base64 including alignment-shifted forms,
+  an 8-byte fragment, or separator-drip spelling) drops the
+  log line / replaces the response with 502. Secrets under
+  8 bytes are refused at provisioning. This is **not** a
+  guarantee against a handler that legitimately read a secret
+  and deliberately encodes it arbitrarily or drips it one
+  character per response — only grant `Secret` to handlers
+  trusted with the value (see SECURITY.md).
+- **KV prefix scope is a segment boundary** — `kv_prefix("tenant-a")`
+  allows `tenant-a` and `tenant-a/...`, never the sibling
+  namespaces `tenant-a2` / `tenant-abc`. Keys with `..` / `.`
+  segments, `//`, or backslash refuse.
+- **Header framing is strict** — token header names only, no
+  folded/trimmed values, no case-variant duplicates, and
+  handler-set `Content-Length` / `Transfer-Encoding` /
+  hop-by-hop headers refuse (the host owns framing). 1xx, 204,
+  304, and HEAD responses must have an empty body. Paths with
+  `//`, dot segments, backslash, or percent-escapes decoding
+  to separators/dots refuse.
 - **Eviction** — `evict` drops the store and secrets, advances the
   generation, and makes the next dispatch a cold start, mirroring
   wasm instance discard.
@@ -147,7 +172,7 @@ are marked for re-measurement before quoting.
 ## Run
 
 ```sh
-blood test --release   # 31 tests: grants, scope, CAS/TTL/increment,
+blood test --release   # 36 tests: grants, scope, CAS/TTL/increment,
                        # deadline 504, framing, isolation, eviction
 cd examples && blood run --release   # counter, CAS+TTL session,
                                      # frame, cold vs warm timing
