@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
+
+## [0.1.0] - 2027-01-01
 
 - Audit fixes: fetch SSRF gate now expands IPv6 literals and
   unwraps mapped/compatible/translated/NAT64/6to4 embeddings
@@ -46,8 +48,6 @@
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## 0.1.0
-
 - Isolate model: per-request `Context`, capability `Grants`
   (KvRead, KvWrite, Fetch, Log, Secret), `Limits` with body/response
   ceilings, op budget, and deadline.
@@ -56,3 +56,17 @@
 - Cold/warm lifecycle with `evict`; store persists per isolate only.
 - `edge_handle` wasm32 export; DESIGN.md feasibility research with
   measured cold-start numbers.
+
+### Honest limits
+
+- A per-request isolate policy and budget model, not proof of
+  isolation and not an isolate runtime: Blood provides no
+  scheduler, tenant registry, routing, snapshot/restore, or
+  sockets here, so a host process must own instances, timers,
+  and networking and actually enforce the declared grants,
+  scopes, budgets, and deadlines. `fetch_stub` is deliberately
+  a stub proving the grant+scope gate, not a network fetch.
+  One thread per wasm module caps per-request CPU to one core.
+  Nothing here is audited or certified.
+
+Tested with Blood toolchain 0.0.28.
