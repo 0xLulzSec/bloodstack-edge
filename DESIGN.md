@@ -58,30 +58,64 @@ while building this package.
 
 ## The model in this package
 
-- `Isolate` — one tenant's warm instance: grant template, limits,
-  a key/value store that persists across its requests, secrets held
-  host-side, and cold/warm counters.
-- `Context` — built fresh by every `dispatch`: request id, grants,
-  deadline, remaining op budget, scratch map, log buffer, denial
-  counter. Scratch and logs die with the request; tests prove no
-  leakage into the next dispatch.
+- `Isolate` — one tenant's warm instance, owned by the host: grant
+  template, destination scope, limits, a key/value store that
+  persists across its requests, host-held secrets, cold/warm
+  counters, and a generation that advances on evict. All fields are
+  `priv`; configuration is through host-side methods that mutate in
+  place (no clone/fork constructor).
+- `Context` — built fresh by every `dispatch` and deactivated when
+  it returns: tenant + generation binding, request id, grants,
+  scope, deadline, remaining op budget, capped scratch map, capped
+  log buffer, denial counter, and snapshots of the store/secrets
+  behind `priv` fields. The handler receives only `Context` and
+  `Request`, never the `Isolate`. Scratch and logs die with the
+  request; tests prove no leakage into the next dispatch.
+- Trust boundary: a tenant handler must live in another package,
+  where `priv` fields are sealed (the checker rejects even
+  same-namespace reads of them). Handlers written inside this
+  namespace are host code, not tenant code. The store snapshot is
+  committed back only on a non-5xx, in-limits response; a 5xx or
+  invalid response rolls back to the pre-dispatch store and leaves
+  the isolate cold. Snapshotting costs a store/secrets copy per
+  dispatch — the wasm shape avoids it by keeping both host-side
+  behind imports.
 - Capability calls (`kv_get`, `kv_put`, `secret_get`, `log_line`,
-  `fetch_stub`) check grants first, charge the op budget second,
-  and refuse plainly (counted denial, no trap) so handlers degrade
-  instead of crashing the isolate.
-- `Limits` — body size refused before the handler runs (413),
-  response size replaced after it returns (502), op budget, and a
-  deadline the handler can poll. Hard CPU preemption is a host
-  concern (fuel or epoch interruption in the wasm runtime); the op
-  budget is the cooperative layer.
-- `evict` — drops the store and forces the next dispatch cold,
-  mirroring instance discard.
+  `fetch_stub`) check, in order: active context, deadline, grant
+  bit, destination scope, then charge the op budget. Denied and
+  missing are indistinguishable (no existence oracle); denials are
+  counted and spend no budget. Scope defaults to deny-all
+  (`Scope.none`): fetch hosts, secret names, and KV key prefixes
+  are opted in per isolate; `Scope.unrestricted` is the explicit
+  escape hatch. Known secret values are redacted from logs,
+  response body, and response headers; log lines are escaped to
+  one printable line.
+- `Limits` — method/path/header/body framing refused before the
+  handler runs (400/405/413, without warming the isolate), invalid
+  or oversized responses replaced after it returns (502), op
+  budget, log/KV byte ceilings, and a deadline. The deadline is
+  cooperative: capability calls refuse once the observed host time
+  (`Context.observe_time`, monotonic) passes it. Hard CPU
+  preemption is a host concern (fuel or epoch interruption in the
+  wasm runtime); the op budget is the cooperative layer.
+- `evict` — drops the store and the secrets, advances the
+  generation so pre-evict contexts are stale, and forces the next
+  dispatch cold, mirroring instance discard.
 
-`fetch_stub` is deliberately a stub: it proves the grant gate and
-budget charge without pretending a network exists. In the wasm
-shape it becomes an `extern service` import the host implements.
+`fetch_stub` is deliberately a stub: it proves the grant+scope gate
+and budget charge without pretending a network exists. The gate
+accepts only https on port 443, rejects userinfo, and always denies
+loopback/private/link-local/metadata targets including obfuscated
+numeric forms. In the wasm shape it becomes an `extern service`
+import the host implements; that host must still resolve the name,
+reject private answers, and pin the resolved address at connect
+time (anti-rebinding) — the textual gate here is only layer one.
 
 ## Measured cold start (this machine, Blood 0.0.28, Node V8)
+
+Measured before the capability-gate rewrite (opaque context, scope
+checks, store snapshot per dispatch); re-measure before quoting
+these for the current code.
 
 Native model (`blood run`, 20,000 rounds):
 

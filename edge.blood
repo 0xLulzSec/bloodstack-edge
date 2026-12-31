@@ -2,16 +2,22 @@ namespace bloodstack_edge
 
 // Edge isolate model in pure Blood.
 //
-// An Isolate is one tenant's warm instance: a grant template, a small
-// key/value store that survives across its requests, and counters.
-// Every dispatch builds a fresh Context, so per-request scratch state,
-// logs, and budget can never leak into the next request. Handlers only
-// reach the outside world through Context methods, and each method
-// checks the capability grants the host issued for that request.
+// Trust boundary: the host owns the Isolate (grant template, scope,
+// limits, KV store, secrets). A tenant handler receives only a fresh
+// per-request Context plus the Request -- never the Isolate -- and can
+// reach the outside world only through the gated capability calls
+// below (kv_get, kv_put, secret_get, log_line, fetch_stub). Context,
+// Isolate, Grants, and Scope fields are `priv`: code in another
+// package can neither read nor write them, and code in another
+// namespace cannot write or construct them. A handler must therefore
+// live outside this namespace/package; handlers written inside it are
+// host code, not tenant code (see DESIGN.md).
 //
-// This mirrors the intended wasm32 shape (see DESIGN.md): one module
-// instance per isolate, host capabilities arriving as imports, and a
-// fresh linear-memory request frame per dispatch.
+// Every dispatch snapshots the store/secrets into the context and
+// commits the store back only when the handler finishes with a
+// non-5xx, in-limits response. A 5xx or invalid response rolls the
+// store back to its pre-dispatch state and leaves the isolate cold,
+// mirroring instance discard after a trap.
 
 /// A host capability a handler may be granted for one request.
 @derive(Copy, Eq)
@@ -34,13 +40,17 @@ pub fn Capability.bit(c: Capability) -> u64 {
     }
 }
 
-/// The set of capabilities granted to one request, as a bit mask.
+/// The set of capability bits granted to one request. Bits alone are
+/// never sufficient: the isolate's Scope must also allow the concrete
+/// target (fetch host, secret name, KV key prefix).
 @derive(Copy, Eq)
 pub struct Grants {
-    pub mask: u64
+    priv mask: u64
 }
 
 pub fn Grants.none() -> Grants { Grants { mask: 0 } }
+
+/// All capability bits. Scope still applies on top of this.
 pub fn Grants.all() -> Grants { Grants { mask: 31 } }
 
 pub fn Grants.with(g: Grants, c: Capability) -> Grants {
@@ -51,6 +61,74 @@ pub fn Grants.has(g: Grants, c: Capability) -> bool {
     (g.mask & c.bit()) != 0
 }
 
+/// Destination scope for capability calls, set by the host per
+/// isolate. The default (Scope.none) allows no fetch host, no secret
+/// name, and no KV key: the host must opt each destination in.
+/// Scope.unrestricted is the explicit escape hatch; even then fetch
+/// to loopback/private/link-local/metadata targets is always denied.
+pub struct Scope {
+    priv unrestricted: bool
+    priv fetch_hosts: Vec<str>
+    priv secret_names: Vec<str>
+    priv kv_read_prefix: str
+    priv kv_read_scoped: bool
+    priv kv_write_prefix: str
+    priv kv_write_scoped: bool
+}
+
+pub fn Scope.none() -> Scope {
+    Scope {
+        unrestricted: false,
+        fetch_hosts: Vec.new<str>(),
+        secret_names: Vec.new<str>(),
+        kv_read_prefix: "",
+        kv_read_scoped: false,
+        kv_write_prefix: "",
+        kv_write_scoped: false,
+    }
+}
+
+pub fn Scope.unrestricted() -> Scope {
+    let s = Scope.none()
+    s.unrestricted = true
+    s
+}
+
+/// Allow fetch to one exact host (case-insensitive, port 443 only).
+pub fn Scope.allow_fetch(move s: Scope, host: str) -> Scope {
+    s.fetch_hosts.push(normalize_host(host))
+    s
+}
+
+/// Allow reading one named secret.
+pub fn Scope.allow_secret(move s: Scope, name: str) -> Scope {
+    s.secret_names.push(name.clone())
+    s
+}
+
+/// Allow KV reads under a key prefix ("" means every tenant key).
+pub fn Scope.kv_read_prefix(move s: Scope, prefix: str) -> Scope {
+    s.kv_read_prefix = prefix.clone()
+    s.kv_read_scoped = true
+    s
+}
+
+/// Allow KV writes under a key prefix ("" means every tenant key).
+pub fn Scope.kv_write_prefix(move s: Scope, prefix: str) -> Scope {
+    s.kv_write_prefix = prefix.clone()
+    s.kv_write_scoped = true
+    s
+}
+
+/// Allow KV reads and writes under one key prefix.
+pub fn Scope.kv_prefix(move s: Scope, prefix: str) -> Scope {
+    s.kv_read_prefix = prefix.clone()
+    s.kv_read_scoped = true
+    s.kv_write_prefix = prefix.clone()
+    s.kv_write_scoped = true
+    s
+}
+
 /// Resource ceilings enforced on every dispatch.
 @derive(Copy, Eq)
 pub struct Limits {
@@ -58,6 +136,10 @@ pub struct Limits {
     pub max_response_bytes: u64
     pub op_budget: u64
     pub deadline_ms: u64
+    pub max_log_bytes: u64 = 65536
+    pub max_kv_bytes: u64 = 1048576
+    pub max_header_bytes: u64 = 16384
+    pub max_path_bytes: u64 = 4096
 }
 
 pub fn Limits.default() -> Limits {
@@ -78,26 +160,56 @@ pub fn Request.new(method: str, path: str, body: str) -> Request {
 pub struct Response {
     pub status: u64
     pub body: str
+    pub headers: Map<str, str>
 }
 
 pub fn Response.text(status: u64, body: str) -> Response {
-    Response { status, body: body.clone() }
+    let headers = Map.new<str, str>()
+    headers.insert("content-type", "text/plain; charset=utf-8")
+    Response { status, body: body.clone(), headers }
 }
 
-/// Per-request context. Created fresh by dispatch, dropped after it.
-/// Scratch, logs, and remaining budget live exactly one request.
+/// Per-request context. Created fresh by dispatch, deactivated when
+/// dispatch returns. Bound to one tenant and one isolate generation;
+/// scratch, logs, and remaining budget live exactly one request. The
+/// store/secrets snapshots inside are host data behind `priv` fields:
+/// the handler can only touch them through the gated calls.
 pub struct Context {
-    pub request_id: u64
-    pub grants: Grants
-    pub started_ms: u64
-    pub deadline_ms: u64
-    pub ops_left: u64
-    pub scratch: Map<str, str>
-    pub logs: Vec<str>
-    pub denied: u64
+    priv tenant: str
+    priv generation: u64
+    priv request_id: u64
+    priv grants: Grants
+    priv scope: Scope
+    priv limits: Limits
+    priv started_ms: u64
+    priv deadline_ms: u64
+    priv last_now_ms: u64
+    priv ops_left: u64
+    priv scratch: Map<str, str>
+    priv scratch_bytes: u64
+    priv logs: Vec<str>
+    priv log_bytes: u64
+    priv denied: u64
+    priv store: Map<str, str>
+    priv secrets: Map<str, str>
+    priv active: bool
 }
 
+pub fn Context.tenant(ctx: Context) -> str { ctx.tenant.clone() }
+pub fn Context.generation(ctx: Context) -> u64 { ctx.generation }
+pub fn Context.request_id(ctx: Context) -> u64 { ctx.request_id }
+pub fn Context.has(ctx: Context, c: Capability) -> bool { ctx.grants.has(c) }
+pub fn Context.ops_left(ctx: Context) -> u64 { ctx.ops_left }
+pub fn Context.denied_count(ctx: Context) -> u64 { ctx.denied }
+pub fn Context.started_ms(ctx: Context) -> u64 { ctx.started_ms }
+pub fn Context.deadline_ms(ctx: Context) -> u64 { ctx.deadline_ms }
+
+/// Spend op budget. Only ever decreases the remaining budget; a
+/// charge beyond it (or after the deadline / dispatch) refuses.
 pub fn Context.charge(mut ctx: Context, ops: u64) -> bool {
+    if !ctx.active || ctx.last_now_ms > ctx.deadline_ms {
+        return false
+    }
     if ops > ctx.ops_left {
         ctx.ops_left = 0
         return false
@@ -110,93 +222,468 @@ pub fn Context.expired(ctx: Context, now_ms: u64) -> bool {
     now_ms > ctx.deadline_ms
 }
 
-/// One tenant's warm isolate. The store persists across requests of
-/// this isolate only; a second isolate never sees it.
+/// Report the host clock to the context. Monotonic: time never moves
+/// backwards, so a handler cannot un-expire itself. Capability calls
+/// refuse once the observed time passes the deadline. Hard CPU
+/// preemption remains the wasm host's job (fuel/epoch, DESIGN.md).
+pub fn Context.observe_time(mut ctx: Context, now_ms: u64) {
+    if now_ms > ctx.last_now_ms {
+        ctx.last_now_ms = now_ms
+    }
+}
+
+/// Per-request scratch space (the handler's own data, no grant
+/// needed), capped so it cannot grow without bound.
+pub fn Context.scratch_get(ctx: Context, key: str) -> Option<str> {
+    ctx.scratch.get_cloned(key)
+}
+
+pub fn Context.scratch_put(mut ctx: Context, key: str, value: str) -> bool {
+    if !ctx.active || key.len() > 128 || value.len() > 8192 {
+        return false
+    }
+    let old = ctx.scratch.get_cloned(key) ?? ""
+    let is_new = !ctx.scratch.contains(key)
+    if is_new && ctx.scratch.len() >= 256 {
+        return false
+    }
+    let next_bytes = ctx.scratch_bytes - old.len() + value.len()
+        + if is_new { key.len() } else { 0 }
+    if next_bytes > 65536 {
+        return false
+    }
+    ctx.scratch_bytes = next_bytes
+    ctx.scratch.insert(key.clone(), value.clone())
+    true
+}
+
+/// One tenant's warm isolate, owned by the host. The store persists
+/// across requests of this isolate only; a second isolate never
+/// sees it. Secrets are host-held and cleared on evict.
 pub struct Isolate {
-    pub name: str
-    pub grants: Grants
-    pub limits: Limits
-    pub store: Map<str, str>
-    pub secrets: Map<str, str>
-    pub requests: u64
-    pub cold_starts: u64
-    pub warm: bool
+    priv name: str
+    priv grants: Grants
+    priv scope: Scope
+    priv limits: Limits
+    priv store: Map<str, str>
+    priv secrets: Map<str, str>
+    priv requests: u64
+    priv cold_starts: u64
+    priv warm: bool
+    priv generation: u64
 }
 
 pub fn Isolate.new(name: str, grants: Grants) -> Isolate {
     Isolate {
         name: name.clone(),
         grants,
+        scope: Scope.none(),
         limits: Limits.default(),
         store: Map.new<str, str>(),
         secrets: Map.new<str, str>(),
         requests: 0,
         cold_starts: 0,
         warm: false,
+        generation: 1,
     }
 }
 
-pub fn Isolate.with_limits(iso: Isolate, limits: Limits) -> Isolate {
-    let out = iso.clone()
-    out.limits = limits
+pub fn Isolate.name(iso: Isolate) -> str { iso.name.clone() }
+pub fn Isolate.requests(iso: Isolate) -> u64 { iso.requests }
+pub fn Isolate.cold_starts(iso: Isolate) -> u64 { iso.cold_starts }
+pub fn Isolate.is_warm(iso: Isolate) -> bool { iso.warm }
+pub fn Isolate.generation(iso: Isolate) -> u64 { iso.generation }
+pub fn Isolate.grants(iso: Isolate) -> Grants { iso.grants }
+pub fn Isolate.limits(iso: Isolate) -> Limits { iso.limits }
+
+/// Host-side configuration. These mutate in place; there is no
+/// clone/fork constructor, so an isolate's state cannot be forked
+/// by accident.
+pub fn Isolate.with_limits(mut iso: Isolate, limits: Limits) {
+    iso.limits = limits
+}
+
+pub fn Isolate.with_scope(mut iso: Isolate, scope: Scope) {
+    iso.scope = scope.clone()
+}
+
+pub fn Isolate.set_grants(mut iso: Isolate, grants: Grants) {
+    iso.grants = grants
+}
+
+/// Host-side secret provisioning, capped. Returns false when refused.
+pub fn Isolate.put_secret(mut iso: Isolate, name: str, value: str) -> bool {
+    if name.len() == 0 || name.len() > 128 || value.len() > 8192 {
+        return false
+    }
+    if !iso.secrets.contains(name) && iso.secrets.len() >= 256 {
+        return false
+    }
+    iso.secrets.insert(name.clone(), value.clone())
+    true
+}
+
+// --- internal helpers -------------------------------------------------
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        return std.u64.MAX
+    }
+    a + b
+}
+
+priv fn sat_inc(a: u64) -> u64 { sat_add(a, 1) }
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn normalize_host(host: str) -> str {
+    let h = lower_ascii(host.trim())
+    if h.ends_with(".") && h.len() > 1 {
+        return h[..h.len() - 1].clone()
+    }
+    h
+}
+
+priv fn has_control(s: str, allow_tab: bool) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 127 || (b < 32 && !(allow_tab && b == 9)) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Replace every known secret value in `text` with a marker, so a
+/// secret cannot leave through logs, response body, or headers even
+/// when the handler legitimately read it.
+priv fn redact(ctx: Context, text: str) -> str {
+    let out = text.clone()
+    for name in ctx.secrets.keys_view() {
+        let value = ctx.secrets.get_cloned(name) ?? ""
+        if value.len() > 0 {
+            out = out.replace(value, "[redacted]")
+        }
+    }
     out
 }
 
-pub fn Isolate.put_secret(mut iso: Isolate, name: str, value: str) {
-    iso.secrets.insert(name.clone(), value.clone())
-}
-
-/// Host-side capability calls, gated on the request's grants. Each
-/// denied call is counted on the context and returns a plain refusal
-/// instead of trapping, so a handler can degrade gracefully.
-pub fn kv_get(mut ctx: Context, iso: Isolate, key: str) -> Option<str> {
-    if !ctx.grants.has(Capability.KvRead) {
-        ctx.denied = ctx.denied + 1
-        return Option.None
+/// Escape control characters so a log line is always one printable
+/// line (no terminal/log injection).
+priv fn escape_log(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 || b == 127 {
+            out.push_byte(63)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
     }
-    if !ctx.charge(1) { return Option.None }
-    iso.store.get_cloned(key)
+    out.to_str() ?? ""
 }
 
-pub fn kv_put(mut ctx: Context, mut iso: Isolate, key: str, value: str) -> bool {
-    if !ctx.grants.has(Capability.KvWrite) {
-        ctx.denied = ctx.denied + 1
+/// Common gate: active context, inside deadline, capability bit
+/// granted. Denials are counted; budget is charged by the caller
+/// only after scope checks pass, so a denied call spends nothing.
+priv fn precheck(mut ctx: Context, c: Capability) -> bool {
+    if !ctx.active || ctx.last_now_ms > ctx.deadline_ms || !ctx.grants.has(c) {
+        ctx.denied = sat_inc(ctx.denied)
         return false
     }
-    if !ctx.charge(1) { return false }
-    iso.store.insert(key.clone(), value.clone())
     true
 }
 
-pub fn secret_get(mut ctx: Context, iso: Isolate, name: str) -> Option<str> {
-    if !ctx.grants.has(Capability.Secret) {
-        ctx.denied = ctx.denied + 1
+priv fn deny(mut ctx: Context) -> bool {
+    ctx.denied = sat_inc(ctx.denied)
+    false
+}
+
+/// Whether a context belongs to this isolate's current generation.
+/// Host-side invariant check; capability calls never take an isolate
+/// at all, so a context cannot be aimed at another tenant.
+priv fn context_bound(ctx: Context, iso: Isolate) -> bool {
+    ctx.active && ctx.tenant == iso.name && ctx.generation == iso.generation
+}
+
+priv fn store_bytes(store: Map<str, str>) -> u64 {
+    let total: u64 = 0
+    for k in store.keys_view() {
+        let v = store.get_cloned(k) ?? ""
+        total = sat_add(total, sat_add(k.len(), v.len()))
+    }
+    total
+}
+
+// --- capability calls ---------------------------------------------------
+
+/// Host-side capability calls, gated on grant bit + scope + deadline
+/// + op budget. Each denied call is counted on the context and
+/// returns a plain refusal instead of trapping, so a handler can
+/// degrade gracefully. Denied and missing look identical (None /
+/// false) so the calls are not an existence oracle.
+pub fn kv_get(mut ctx: Context, key: str) -> Option<str> {
+    if !precheck(mut ctx, Capability.KvRead) {
+        return Option.None
+    }
+    if key.len() > 256 {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if !ctx.scope.unrestricted && !(ctx.scope.kv_read_scoped && key.starts_with(ctx.scope.kv_read_prefix)) {
+        let _ = deny(mut ctx)
         return Option.None
     }
     if !ctx.charge(1) { return Option.None }
-    iso.secrets.get_cloned(name)
+    ctx.store.get_cloned(key)
+}
+
+pub fn kv_put(mut ctx: Context, key: str, value: str) -> bool {
+    if !precheck(mut ctx, Capability.KvWrite) {
+        return false
+    }
+    if key.len() == 0 || key.len() > 256 || value.len() > 65536 {
+        return deny(mut ctx)
+    }
+    if !ctx.scope.unrestricted && !(ctx.scope.kv_write_scoped && key.starts_with(ctx.scope.kv_write_prefix)) {
+        return deny(mut ctx)
+    }
+    let is_new = !ctx.store.contains(key)
+    if is_new && ctx.store.len() >= 1024 {
+        return deny(mut ctx)
+    }
+    let old = ctx.store.get_cloned(key) ?? ""
+    let next_total = store_bytes(ctx.store) - old.len() + value.len()
+    if is_new {
+        if sat_add(next_total, key.len()) > ctx.limits.max_kv_bytes {
+            return deny(mut ctx)
+        }
+    } else if next_total > ctx.limits.max_kv_bytes {
+        return deny(mut ctx)
+    }
+    if !ctx.charge(sat_add(1, value.len() / 1024)) { return false }
+    ctx.store.insert(key.clone(), value.clone())
+    true
+}
+
+pub fn secret_get(mut ctx: Context, name: str) -> Option<str> {
+    if !precheck(mut ctx, Capability.Secret) {
+        return Option.None
+    }
+    if name.len() > 128 {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if !ctx.scope.unrestricted && !ctx.scope.secret_names.contains(name) {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if !ctx.charge(1) { return Option.None }
+    ctx.secrets.get_cloned(name)
 }
 
 pub fn log_line(mut ctx: Context, line: str) -> bool {
-    if !ctx.grants.has(Capability.Log) {
-        ctx.denied = ctx.denied + 1
+    if !precheck(mut ctx, Capability.Log) {
         return false
     }
-    ctx.logs.push(line.clone())
+    if line.len() > 4096 || sat_add(ctx.log_bytes, line.len()) > ctx.limits.max_log_bytes {
+        return deny(mut ctx)
+    }
+    if !ctx.charge(sat_add(1, line.len() / 256)) { return false }
+    let safe = escape_log(redact(ctx, line))
+    ctx.log_bytes = sat_add(ctx.log_bytes, line.len())
+    ctx.logs.push(safe)
     true
 }
 
-/// Outbound fetch is a host import in the wasm shape; here the gate is
-/// the real behaviour and the payload is a deterministic stub naming
-/// the URL, so tests can prove the grant check without any network.
+/// Parse and validate a fetch target. Returns the normalized host
+/// when the URL is https, port 443 (or absent), has no userinfo, and
+/// the host is not loopback/private/link-local/metadata in any
+/// textual form this gate can see. The real host must still resolve
+/// the name, reject private answers, and pin the resolved address
+/// at connect time (anti-rebinding); this gate is the first layer.
+priv fn fetch_host(url: str) -> Option<str> {
+    if url.len() > 2048 || has_control(url, false) || url.contains(" ")
+        || url.contains("\\") {
+        return Option.None
+    }
+    if !url.starts_with("https://") {
+        return Option.None
+    }
+    let rest = url[8..].clone()
+    let end: u64 = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            end = i
+            i = rest.len()
+        } else {
+            i = i + 1
+        }
+    }
+    let authority = rest[..end].clone()
+    if authority.len() == 0 || authority.contains("@") || authority.contains("%") {
+        return Option.None
+    }
+    let host = ""
+    if authority.starts_with("[") {
+        // Bracketed IPv6 literal, optional :port after the bracket.
+        let close: u64 = std.u64.MAX
+        let j: u64 = 0
+        while j < authority.len() {
+            if authority.byte(j) == 93 {
+                close = j
+                j = authority.len()
+            } else {
+                j = j + 1
+            }
+        }
+        if close == std.u64.MAX {
+            return Option.None
+        }
+        host = authority[..close + 1].clone()
+        let tail = authority[close + 1..].clone()
+        if tail.len() > 0 && tail != ":443" {
+            return Option.None
+        }
+        let inner = lower_ascii(authority[1..close].clone())
+        if inner == "::1" || inner == "::" || inner.starts_with("::ffff:")
+            || inner.starts_with("fe8") || inner.starts_with("fe9")
+            || inner.starts_with("fea") || inner.starts_with("feb")
+            || inner.starts_with("fc") || inner.starts_with("fd") {
+            return Option.None
+        }
+        return Option.Some(normalize_host(host))
+    }
+    // DNS name or IPv4, optional :port (443 only).
+    let name = authority.clone()
+    let colon_count: u64 = 0
+    let colon_at: u64 = 0
+    let k: u64 = 0
+    while k < authority.len() {
+        if authority.byte(k) == 58 {
+            colon_count = colon_count + 1
+            colon_at = k
+        }
+        k = k + 1
+    }
+    if colon_count > 1 {
+        return Option.None
+    }
+    if colon_count == 1 {
+        if authority[colon_at..].clone() != ":443" {
+            return Option.None
+        }
+        name = authority[..colon_at].clone()
+    }
+    host = normalize_host(name)
+    if host.len() == 0 || host.len() > 253 || host.starts_with(".")
+        || host.starts_with("-") || host.ends_with("-")
+        || host.contains("..") || host.contains(".-") || host.contains("-.") {
+        return Option.None
+    }
+    if host == "localhost" || host.ends_with(".localhost")
+        || host == "metadata.google.internal" || host == "metadata"
+        || host == "instance-data" || host.ends_with(".internal") {
+        return Option.None
+    }
+    // Host labels: alphanumerics, hyphen, dot. Anything else (incl.
+    // underscore and %-encoding, already excluded) is refused.
+    let all_numeric: bool = true
+    let m: u64 = 0
+    while m < host.len() {
+        let b = host.byte(m)
+        let digit = b >= 48 && b <= 57
+        let alpha = (b >= 97 && b <= 122)
+        if !digit && !alpha && b != 45 && b != 46 {
+            return Option.None
+        }
+        if !digit && b != 46 {
+            all_numeric = false
+        }
+        m = m + 1
+    }
+    if host.starts_with("0x") {
+        return Option.None
+    }
+    if all_numeric {
+        // inet_aton forms (single number, short forms) are refused;
+        // a dotted quad must be a public address.
+        let parts = host.split(".")
+        if parts.len() != 4 {
+            return Option.None
+        }
+        let octets = Vec.new<u64>()
+        for part in parts {
+            if part.len() == 0 || part.len() > 3 {
+                return Option.None
+            }
+            if part.len() > 1 && part.starts_with("0") {
+                return Option.None
+            }
+            let n = std.num.parse_u64(part) ?? 999
+            if n > 255 {
+                return Option.None
+            }
+            octets.push(n)
+        }
+        let a = octets[0]
+        let b = octets[1]
+        if a == 0 || a == 10 || a == 127 || a >= 224
+            || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31)
+            || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127)
+            || (a == 198 && (b == 18 || b == 19)) || (a == 192 && b == 0) {
+            return Option.None
+        }
+    }
+    Option.Some(host)
+}
+
+/// Outbound fetch is a host import in the wasm shape; here the gate
+/// is the real behaviour and the payload is a deterministic stub
+/// naming only the host (never the URL, which may carry secrets),
+/// so tests can prove the grant+scope check without any network.
 pub fn fetch_stub(mut ctx: Context, url: str) -> Option<str> {
-    if !ctx.grants.has(Capability.Fetch) {
-        ctx.denied = ctx.denied + 1
+    if !precheck(mut ctx, Capability.Fetch) {
+        return Option.None
+    }
+    let host = fetch_host(url) ?? {
+        let _ = deny(mut ctx)
+        return Option.None
+    }
+    if !ctx.scope.unrestricted && !ctx.scope.fetch_hosts.contains(host) {
+        let _ = deny(mut ctx)
         return Option.None
     }
     if !ctx.charge(10) { return Option.None }
-    Option.Some("fetched:${url}")
+    Option.Some("fetched:${host}")
 }
+
+// --- dispatch -----------------------------------------------------------
 
 /// Outcome of one dispatch, including the accounting a host would log.
 pub struct Outcome {
@@ -205,70 +692,194 @@ pub struct Outcome {
     pub denied: u64
     pub ops_used: u64
     pub logs: Vec<str>
+    pub generation: u64
+}
+
+priv fn valid_method(method: str) -> bool {
+    method == "GET" || method == "POST" || method == "PUT"
+        || method == "DELETE" || method == "PATCH" || method == "HEAD"
+        || method == "OPTIONS"
+}
+
+/// 0 when the request may run, else the refusal status. Checked
+/// before the handler runs and before the isolate warms.
+priv fn request_refusal(iso: Isolate, req: Request) -> u64 {
+    if !valid_method(req.method) {
+        return 405
+    }
+    if req.path.len() == 0 || req.path.len() > iso.limits.max_path_bytes
+        || !req.path.starts_with("/") || has_control(req.path, false)
+        || req.path.contains(" ") {
+        return 400
+    }
+    if req.headers.len() > 64 {
+        return 400
+    }
+    let header_bytes: u64 = 0
+    for k in req.headers.keys_view() {
+        let v = req.headers.get_cloned(k) ?? ""
+        if k.len() == 0 || k.len() > 128 || has_control(k, false)
+            || k.contains(" ") || k.contains(":") || has_control(v, true) {
+            return 400
+        }
+        header_bytes = sat_add(header_bytes, sat_add(k.len(), v.len()))
+        if header_bytes > iso.limits.max_header_bytes {
+            return 400
+        }
+    }
+    if req.body.len() > iso.limits.max_body_bytes {
+        return 413
+    }
+    0
+}
+
+priv fn refusal_body(status: u64) -> str {
+    match status {
+        400 => "bad request",
+        405 => "method not allowed",
+        413 => "request body too large",
+        _ => "refused",
+    }
 }
 
 /// Run one request through an isolate. `now_ms` is the host clock
 /// reading at dispatch; the handler receives a fresh context and may
-/// only act through the gated calls above. Oversized bodies are
-/// refused before the handler runs, and oversized responses are
-/// replaced after it returns.
-pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Context, mut Isolate, Request| -> Response) -> Outcome {
-    let cold = !iso.warm
-    if cold {
-        iso.warm = true
-        iso.cold_starts = iso.cold_starts + 1
-    }
-    iso.requests = iso.requests + 1
-    let ctx = Context {
-        request_id: iso.requests,
-        grants: iso.grants,
-        started_ms: now_ms,
-        deadline_ms: now_ms + iso.limits.deadline_ms,
-        ops_left: iso.limits.op_budget,
-        scratch: Map.new<str, str>(),
-        logs: Vec.new<str>(),
-        denied: 0,
-    }
-    if req.body.len() > iso.limits.max_body_bytes {
+/// only act through the gated calls above. Invalid/oversized
+/// requests are refused before the handler runs (and do not warm
+/// the isolate); oversized/invalid/5xx responses roll the store
+/// back and leave the isolate cold.
+pub fn dispatch(mut iso: Isolate, req: Request, now_ms: u64, handler: |mut Context, Request| -> Response) -> Outcome {
+    iso.requests = sat_inc(iso.requests)
+    let refusal = request_refusal(iso, req)
+    if refusal != 0 {
         return Outcome {
-            response: Response.text(413, "request body too large"),
-            cold_start: cold,
+            response: Response.text(refusal, refusal_body(refusal)),
+            cold_start: !iso.warm,
             denied: 0,
             ops_used: 0,
-            logs: ctx.logs.clone(),
+            logs: Vec.new<str>(),
+            generation: iso.generation,
         }
     }
-    let resp = handler(mut ctx, mut iso, req)
-    let final = if resp.body.len() > iso.limits.max_response_bytes {
-        Response.text(502, "response too large")
-    } else {
-        resp
+    let cold = !iso.warm
+    if cold {
+        iso.cold_starts = sat_inc(iso.cold_starts)
     }
+    let ctx = Context {
+        tenant: iso.name.clone(),
+        generation: iso.generation,
+        request_id: iso.requests,
+        grants: iso.grants,
+        scope: iso.scope.clone(),
+        limits: iso.limits,
+        started_ms: now_ms,
+        deadline_ms: sat_add(now_ms, iso.limits.deadline_ms),
+        last_now_ms: now_ms,
+        ops_left: iso.limits.op_budget,
+        scratch: Map.new<str, str>(),
+        scratch_bytes: 0,
+        logs: Vec.new<str>(),
+        log_bytes: 0,
+        denied: 0,
+        store: iso.store.clone(),
+        secrets: iso.secrets.clone(),
+        active: true,
+    }
+    let resp = handler(mut ctx, req)
+    let bound = context_bound(ctx, iso)
+    ctx.active = false
+    // Redact secrets from anything leaving, then validate framing.
+    resp.body = redact(ctx, resp.body)
+    let header_bytes: u64 = 0
+    let headers_ok: bool = true
+    let safe_headers = Map.new<str, str>()
+    for k in resp.headers.keys_view() {
+        let v = resp.headers.get_cloned(k) ?? ""
+        if k.len() == 0 || k.len() > 128 || has_control(k, false)
+            || k.contains(" ") || k.contains(":") || has_control(v, true) {
+            headers_ok = false
+        }
+        header_bytes = sat_add(header_bytes, sat_add(k.len(), v.len()))
+        safe_headers.insert(k.clone(), redact(ctx, v))
+    }
+    resp.headers = safe_headers
+    let ops_used = if ctx.ops_left > iso.limits.op_budget {
+        0
+    } else {
+        iso.limits.op_budget - ctx.ops_left
+    }
+    let invalid = resp.status < 100 || resp.status > 599 || !headers_ok
+        || header_bytes > iso.limits.max_header_bytes
+        || resp.body.len() > iso.limits.max_response_bytes
+    if invalid || resp.status >= 500 {
+        // Roll back: store keeps its pre-dispatch state, isolate
+        // stays/goes cold. An invalid response is replaced; a 5xx
+        // from the handler is passed through (already redacted).
+        iso.warm = false
+        let final = if invalid {
+            Response.text(502, "invalid response")
+        } else {
+            resp
+        }
+        return Outcome {
+            response: final,
+            cold_start: cold,
+            denied: ctx.denied,
+            ops_used,
+            logs: ctx.logs.clone(),
+            generation: iso.generation,
+        }
+    }
+    if bound {
+        iso.store = ctx.store.clone()
+    }
+    iso.warm = true
     Outcome {
-        response: final,
+        response: resp,
         cold_start: cold,
         denied: ctx.denied,
-        ops_used: iso.limits.op_budget - ctx.ops_left,
+        ops_used,
         logs: ctx.logs.clone(),
+        generation: iso.generation,
     }
 }
 
-/// Evict a warm isolate: the next dispatch is a cold start again and
-/// the store is dropped, matching instance discard after a trap.
+/// Evict a warm isolate: the next dispatch is a cold start again,
+/// the store and secrets are dropped, and the generation advances
+/// so any context from before the evict is stale. Mirrors instance
+/// discard after a trap or tenant removal.
 pub fn evict(mut iso: Isolate) {
     iso.warm = false
     iso.store = Map.new<str, str>()
+    iso.secrets = Map.new<str, str>()
+    iso.generation = sat_inc(iso.generation)
 }
 
 /// Wasm entry point: one request in, one response out, through the
 /// same dispatch path. Blood has no mutable globals, so each call
 /// builds its isolate fresh; warm state across calls is the host's
-/// to keep and pass back in (see DESIGN.md). Returns bytes written.
+/// to keep and pass back in (see DESIGN.md). The example handler
+/// needs no capabilities, so it gets none, and the request path is
+/// never reflected into the body. Returns the number of bytes the
+/// full output needs; when that exceeds the output buffer only a
+/// prefix is written and the caller detects truncation from the
+/// return value. Invalid UTF-8 is a 400, never a silent fallback.
 @export("edge_handle")
 pub fn edge_handle(req: [u8], mut out: [u8]) -> u64 {
-    let path = std.text.from_utf8_slice(req) ?? "/"
-    let iso = Isolate.new("wasm", Grants.all())
-    let outcome = dispatch(mut iso, Request.new("GET", path, ""), 0, wasm_handler)
+    let path = std.text.from_utf8_slice(req) ?? ""
+    let outcome = if path.len() == 0 && req.len() > 0 {
+        Outcome {
+            response: Response.text(400, "bad request"),
+            cold_start: true,
+            denied: 0,
+            ops_used: 0,
+            logs: Vec.new<str>(),
+            generation: 1,
+        }
+    } else {
+        let iso = Isolate.new("wasm", Grants.none())
+        dispatch(mut iso, Request.new("GET", if path.len() == 0 { "/" } else { path }, ""), 0, wasm_handler)
+    }
     let text = "${outcome.response.status}:${outcome.response.body}"
     let bytes = std.bytes.of_str(text)
     let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
@@ -277,10 +888,10 @@ pub fn edge_handle(req: [u8], mut out: [u8]) -> u64 {
         out[i] = bytes[i]
         i = i + 1
     }
-    n
+    bytes.len()
 }
 
-priv fn wasm_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+priv fn wasm_handler(mut ctx: Context, req: Request) -> Response {
     let _ = ctx.charge(1)
-    Response.text(200, "hello from ${iso.name} at ${req.path}")
+    Response.text(200, "hello from edge")
 }

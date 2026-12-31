@@ -1,33 +1,146 @@
 namespace bloodstack_edge
 
-priv fn echo_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+// Handlers here are host-side test fixtures. Tenant handlers in a
+// real deployment live in another package, where Context/Isolate
+// `priv` fields are sealed and the handler never receives the
+// Isolate at all -- only the gated Context.
+
+priv fn echo_handler(mut ctx: Context, req: Request) -> Response {
     let _ = ctx.charge(1)
-    Response.text(200, "${iso.name}:${req.method} ${req.path} ${req.body}")
+    Response.text(200, "${ctx.tenant()}:${req.method} ${req.path} ${req.body}")
 }
 
-priv fn counter_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
-    let n = kv_get(mut ctx, iso, "count") ?? "0"
+priv fn ping_handler(mut ctx: Context, req: Request) -> Response {
+    let _ = ctx.charge(1)
+    Response.text(200, "ok")
+}
+
+priv fn long_handler(mut ctx: Context, req: Request) -> Response {
+    Response.text(200, "a response longer than four bytes")
+}
+
+priv fn counter_handler(mut ctx: Context, req: Request) -> Response {
+    let n = kv_get(mut ctx, "count") ?? "0"
     let next = (std.num.parse_u64(n) ?? 0) + 1
-    if !kv_put(mut ctx, mut iso, "count", "${next}") {
+    if !kv_put(mut ctx, "count", "${next}") {
         return Response.text(403, "kv write denied")
     }
     Response.text(200, "${next}")
 }
 
-priv fn scratch_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
-    let seen = ctx.scratch.get_cloned("mark") ?? "clean"
-    ctx.scratch.insert("mark", req.path.clone())
+priv fn scratch_handler(mut ctx: Context, req: Request) -> Response {
+    let seen = ctx.scratch_get("mark") ?? "clean"
+    let _ = ctx.scratch_put("mark", req.path.clone())
     Response.text(200, seen)
 }
 
-priv fn greedy_handler(mut ctx: Context, mut iso: Isolate, req: Request) -> Response {
+priv fn greedy_handler(mut ctx: Context, req: Request) -> Response {
     let got = fetch_stub(mut ctx, "https://example.com/")
-    let key = secret_get(mut ctx, iso, "api-key")
+    let key = secret_get(mut ctx, "api-key")
     let _ = log_line(mut ctx, "trying everything")
     if got is .Some(_) || key is .Some(_) {
         return Response.text(200, "granted")
     }
     Response.text(403, "denied")
+}
+
+priv fn secret_only_handler(mut ctx: Context, req: Request) -> Response {
+    let key = secret_get(mut ctx, "api-key")
+    if key is .Some(_) {
+        return Response.text(200, "has secret")
+    }
+    Response.text(403, "no secret")
+}
+
+priv fn fetch_probe_handler(mut ctx: Context, req: Request) -> Response {
+    let got = fetch_stub(mut ctx, req.body.clone())
+    if got is .Some(v) {
+        return Response.text(200, v)
+    }
+    Response.text(403, "fetch denied")
+}
+
+priv fn secret_probe_handler(mut ctx: Context, req: Request) -> Response {
+    let got = secret_get(mut ctx, req.body.clone())
+    if got is .Some(_) {
+        return Response.text(200, "has secret")
+    }
+    Response.text(403, "secret denied")
+}
+
+priv fn kv_probe_handler(mut ctx: Context, req: Request) -> Response {
+    if req.method == "PUT" {
+        if kv_put(mut ctx, req.body.clone(), "v") {
+            return Response.text(200, "written")
+        }
+        return Response.text(403, "kv write denied")
+    }
+    let got = kv_get(mut ctx, req.body.clone())
+    if got is .Some(v) {
+        return Response.text(200, v)
+    }
+    Response.text(403, "kv read denied")
+}
+
+priv fn kv_value_handler(mut ctx: Context, req: Request) -> Response {
+    if kv_put(mut ctx, "k", req.body.clone()) {
+        return Response.text(200, "written")
+    }
+    Response.text(403, "kv write denied")
+}
+
+priv fn fail_after_put_handler(mut ctx: Context, req: Request) -> Response {
+    let _ = kv_put(mut ctx, "count", "99")
+    Response.text(500, "boom")
+}
+
+priv fn bad_header_handler(mut ctx: Context, req: Request) -> Response {
+    let resp = Response.text(200, "ok")
+    resp.headers.insert("x-bad", "a\r\nInjected: 1")
+    resp
+}
+
+priv fn bad_status_handler(mut ctx: Context, req: Request) -> Response {
+    Response.text(999, "nope")
+}
+
+priv fn secret_echo_handler(mut ctx: Context, req: Request) -> Response {
+    let value = secret_get(mut ctx, "api-key") ?? "missing"
+    let _ = log_line(mut ctx, "key=${value}\nforged line")
+    Response.text(200, value)
+}
+
+priv fn log_flood_handler(mut ctx: Context, req: Request) -> Response {
+    let ok: u64 = 0
+    if log_line(mut ctx, "0123456789") { ok = ok + 1 }
+    if log_line(mut ctx, "0123456789") { ok = ok + 1 }
+    Response.text(200, "${ok}")
+}
+
+priv fn budget_handler(mut ctx: Context, req: Request) -> Response {
+    let first = ctx.charge(5)
+    let second = ctx.charge(1)
+    Response.text(200, "${first}:${second}:${ctx.ops_left()}")
+}
+
+priv fn deadline_handler(mut ctx: Context, req: Request) -> Response {
+    ctx.observe_time(ctx.deadline_ms() + 1)
+    ctx.observe_time(0)
+    let got = kv_get(mut ctx, "count")
+    if got is .Some(_) {
+        return Response.text(200, "read after deadline")
+    }
+    Response.text(403, "deadline denied")
+}
+
+priv fn deadline_value_handler(mut ctx: Context, req: Request) -> Response {
+    Response.text(200, "${ctx.deadline_ms()}")
+}
+
+priv fn scratch_cap_handler(mut ctx: Context, req: Request) -> Response {
+    let big = ctx.scratch_put("big", std.text.repeat("x", 8193))
+    let small = ctx.scratch_put("small", "v")
+    Response.text(200, "${big}:${small}")
 }
 
 test "grants mask" {
@@ -45,103 +158,265 @@ test "dispatch echoes and marks cold then warm" {
     assert first.response.status == 200
     assert first.response.body == "a:GET /hi x"
     assert first.cold_start
+    assert first.response.headers.get_cloned("content-type") == Option.Some("text/plain; charset=utf-8")
     let second = dispatch(mut iso, Request.new("GET", "/hi", "y"), 100, echo_handler)
     assert !second.cold_start
-    assert iso.requests == 2
-    assert iso.cold_starts == 1
+    assert iso.requests() == 2
+    assert iso.cold_starts() == 1
+    assert iso.is_warm()
 }
 
 test "store persists within an isolate, never across isolates" {
     let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
     let a = Isolate.new("a", grants)
+    a.with_scope(Scope.none().kv_prefix(""))
     let b = Isolate.new("b", grants)
+    b.with_scope(Scope.none().kv_prefix(""))
     assert dispatch(mut a, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
     assert dispatch(mut a, Request.new("POST", "/", ""), 0, counter_handler).response.body == "2"
     assert dispatch(mut b, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
 }
 
-test "per-request scratch never leaks into the next request" {
+test "per-request scratch never leaks into the next request and is capped" {
     let iso = Isolate.new("a", Grants.all())
     assert dispatch(mut iso, Request.new("GET", "/one", ""), 0, scratch_handler).response.body == "clean"
     assert dispatch(mut iso, Request.new("GET", "/two", ""), 0, scratch_handler).response.body == "clean"
+    let capped = dispatch(mut iso, Request.new("GET", "/", ""), 0, scratch_cap_handler)
+    assert capped.response.body == "false:true"
 }
 
 test "capability denials are counted and degrade to 403" {
     let iso = Isolate.new("locked", Grants.none())
-    iso.put_secret("api-key", "s3cret")
+    iso.with_scope(Scope.unrestricted())
+    assert iso.put_secret("api-key", "s3cret")
     let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
     assert out.response.status == 403
     assert out.denied == 3
     assert out.logs.len() == 0
+    // Denial does not escalate or persist as a grant.
+    let again = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
+    assert again.response.status == 403
+    assert !iso.grants().has(Capability.Fetch)
+    assert !iso.grants().has(Capability.Secret)
 }
 
-test "granted capabilities reach fetch, secret, and log" {
+test "grant bits without scope still deny fetch and secret" {
+    let iso = Isolate.new("unscoped", Grants.all())
+    assert iso.put_secret("api-key", "s3cret")
+    let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
+    assert out.response.status == 403
+    assert out.denied == 2
+    assert out.logs.len() == 1
+}
+
+test "granted and scoped capabilities reach fetch, secret, and log" {
     let iso = Isolate.new("open", Grants.all())
-    iso.put_secret("api-key", "s3cret")
+    iso.with_scope(Scope.none().allow_fetch("example.com").allow_secret("api-key"))
+    assert iso.put_secret("api-key", "s3cret")
     let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, greedy_handler)
     assert out.response.status == 200
     assert out.denied == 0
     assert out.logs.len() == 1
-    assert out.ops_used == 11
+    // fetch 10 + secret 1 + log 1 (log lines are charged now)
+    assert out.ops_used == 12
 }
 
 test "kv write without grant is refused" {
     let iso = Isolate.new("readonly", Grants.none().with(Capability.KvRead))
+    iso.with_scope(Scope.none().kv_prefix(""))
     let out = dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler)
     assert out.response.status == 403
     assert out.denied == 1
 }
 
-test "oversized body refused before handler, oversized response replaced" {
+test "scope restricts fetch host, secret name, and kv prefix" {
+    let iso = Isolate.new("scoped", Grants.all())
+    iso.with_scope(Scope.none().allow_fetch("api.example.com").allow_secret("other").kv_prefix("app/"))
+    assert iso.put_secret("api-key", "s3cret")
+    assert dispatch(mut iso, Request.new("POST", "/", "https://evil.example.com/"), 0, fetch_probe_handler).response.status == 403
+    assert dispatch(mut iso, Request.new("POST", "/", "https://api.example.com/x"), 0, fetch_probe_handler).response.status == 200
+    let wrong_secret = dispatch(mut iso, Request.new("POST", "/", "api-key"), 0, secret_probe_handler)
+    assert wrong_secret.response.status == 403
+    assert wrong_secret.denied == 1
+    let missing_secret = dispatch(mut iso, Request.new("POST", "/", "other"), 0, secret_probe_handler)
+    assert missing_secret.response.status == 403
+    assert missing_secret.denied == 0
+    assert dispatch(mut iso, Request.new("PUT", "/", "host/key"), 0, kv_probe_handler).response.status == 403
+    assert dispatch(mut iso, Request.new("PUT", "/", "app/key"), 0, kv_probe_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("GET", "/", "app/key"), 0, kv_probe_handler).response.body == "v"
+    assert dispatch(mut iso, Request.new("GET", "/", "host/key"), 0, kv_probe_handler).response.status == 403
+}
+
+test "fetch denies metadata, private, and obfuscated targets even unrestricted" {
+    let iso = Isolate.new("fetcher", Grants.all())
+    iso.with_scope(Scope.unrestricted())
+    let blocked = [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://metadata.google.internal./",
+        "https://metadata/",
+        "https://localhost/admin",
+        "https://127.0.0.1/",
+        "https://10.0.0.1/",
+        "https://192.168.1.1/",
+        "https://172.16.0.1/",
+        "https://100.100.100.200/",
+        "https://[::1]/",
+        "https://[fd00:ec2::254]/",
+        "https://[::ffff:169.254.169.254]/",
+        "https://2852039166/",
+        "https://0xa9fea9fe/",
+        "https://0177.0.0.1/",
+        "http://api.example.com/",
+        "https://user@api.example.com/",
+        "https://api.example.com:8443/",
+        "https://api.example.com%2e.evil.com/",
+    ]
+    for url in blocked {
+        let out = dispatch(mut iso, Request.new("POST", "/", url.clone()), 0, fetch_probe_handler)
+        assert out.response.status == 403
+    }
+    assert dispatch(mut iso, Request.new("POST", "/", "https://api.example.com/"), 0, fetch_probe_handler).response.status == 200
+    assert dispatch(mut iso, Request.new("POST", "/", "https://8.8.8.8/"), 0, fetch_probe_handler).response.status == 200
+}
+
+test "oversized body refused before handler, oversized response replaced, neither warms" {
     let limits = Limits { max_body_bytes: 4, max_response_bytes: 4, op_budget: 100, deadline_ms: 1000 }
-    let iso = Isolate.new("small", Grants.all()).with_limits(limits)
-    let big_body = dispatch(mut iso, Request.new("POST", "/", "12345"), 0, echo_handler)
+    let iso = Isolate.new("small", Grants.all())
+    iso.with_limits(limits)
+    let big_body = dispatch(mut iso, Request.new("POST", "/", "12345"), 0, ping_handler)
     assert big_body.response.status == 413
-    let big_resp = dispatch(mut iso, Request.new("GET", "/longer-than-four", ""), 0, echo_handler)
+    assert !iso.is_warm()
+    let ok = dispatch(mut iso, Request.new("GET", "/", ""), 0, ping_handler)
+    assert ok.response.status == 200
+    assert ok.cold_start
+    let big_resp = dispatch(mut iso, Request.new("GET", "/", ""), 0, long_handler)
     assert big_resp.response.status == 502
+    assert !iso.is_warm()
 }
 
 test "op budget exhausts and charge refuses beyond it" {
-    let ctx = Context {
-        request_id: 1,
-        grants: Grants.all(),
-        started_ms: 0,
-        deadline_ms: 1000,
-        ops_left: 5,
-        scratch: Map.new<str, str>(),
-        logs: Vec.new<str>(),
-        denied: 0,
-    }
-    assert ctx.charge(5)
-    assert !ctx.charge(1)
-    assert ctx.ops_left == 0
+    let iso = Isolate.new("budget", Grants.all())
+    iso.with_limits(Limits { max_body_bytes: 1024, max_response_bytes: 1024, op_budget: 5, deadline_ms: 1000 })
+    let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, budget_handler)
+    assert out.response.body == "true:false:0"
+    assert out.ops_used == 5
 }
 
-test "deadline is start plus limit" {
-    let iso = Isolate.new("a", Grants.all())
-    let out = dispatch(mut iso, Request.new("GET", "/", ""), 5000, echo_handler)
-    assert out.response.status == 200
-    let ctx = Context {
-        request_id: 1,
-        grants: Grants.all(),
-        started_ms: 5000,
-        deadline_ms: 6000,
-        ops_left: 1,
-        scratch: Map.new<str, str>(),
-        logs: Vec.new<str>(),
-        denied: 0,
-    }
-    assert !ctx.expired(6000)
-    assert ctx.expired(6001)
+test "deadline denies capability calls, never moves backwards, and saturates" {
+    let iso = Isolate.new("timed", Grants.all())
+    iso.with_scope(Scope.none().kv_prefix(""))
+    let out = dispatch(mut iso, Request.new("GET", "/", ""), 5000, deadline_handler)
+    assert out.response.status == 403
+    assert out.denied == 1
+    let edge = Isolate.new("edge-clock", Grants.all())
+    let saturated = dispatch(mut edge, Request.new("GET", "/", ""), std.u64.MAX - 10, deadline_value_handler)
+    assert saturated.response.body == "18446744073709551615"
 }
 
-test "evict forces a cold start and drops the store" {
-    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+test "evict forces a cold start, drops store and secrets, advances generation" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite).with(Capability.Secret)
     let iso = Isolate.new("a", grants)
+    iso.with_scope(Scope.none().kv_prefix("").allow_secret("api-key"))
+    assert iso.put_secret("api-key", "s3cret")
     assert dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
+    assert dispatch(mut iso, Request.new("GET", "/", ""), 0, secret_only_handler).response.status == 200
+    let generation_before = iso.generation()
     evict(mut iso)
+    assert iso.generation() == generation_before + 1
+    assert !iso.is_warm()
     let out = dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler)
     assert out.cold_start
     assert out.response.body == "1"
-    assert iso.cold_starts == 2
+    assert out.generation == iso.generation()
+    assert dispatch(mut iso, Request.new("GET", "/", ""), 0, secret_only_handler).response.status == 403
+}
+
+test "secrets never cross tenants" {
+    let a = Isolate.new("a", Grants.all())
+    a.with_scope(Scope.none().allow_secret("api-key"))
+    assert a.put_secret("api-key", "s3cret")
+    let b = Isolate.new("b", Grants.all())
+    b.with_scope(Scope.none().allow_secret("api-key"))
+    assert dispatch(mut a, Request.new("GET", "/", ""), 0, secret_only_handler).response.status == 200
+    assert dispatch(mut b, Request.new("GET", "/", ""), 0, secret_only_handler).response.status == 403
+}
+
+test "secret values are redacted from logs and response, log lines escaped" {
+    let iso = Isolate.new("redact", Grants.all())
+    iso.with_scope(Scope.none().allow_secret("api-key"))
+    assert iso.put_secret("api-key", "s3cret-value")
+    let out = dispatch(mut iso, Request.new("GET", "/", ""), 0, secret_echo_handler)
+    assert out.response.body == "[redacted]"
+    assert out.logs.len() == 1
+    let line = out.logs[0].clone()
+    assert line.contains("[redacted]")
+    assert !line.contains("s3cret-value")
+    assert !line.contains("\n")
+    assert line.contains("\\n")
+}
+
+test "log and kv caps refuse oversized writes" {
+    let iso = Isolate.new("caps", Grants.all())
+    iso.with_scope(Scope.none().kv_prefix(""))
+    iso.with_limits(Limits { max_body_bytes: 1048576, max_response_bytes: 1048576, op_budget: 10000, deadline_ms: 1000, max_log_bytes: 15, max_kv_bytes: 10 })
+    let logs = dispatch(mut iso, Request.new("GET", "/", ""), 0, log_flood_handler)
+    assert logs.response.body == "1"
+    assert logs.logs.len() == 1
+    let big_value = dispatch(mut iso, Request.new("POST", "/", std.text.repeat("x", 20)), 0, kv_value_handler)
+    assert big_value.response.status == 403
+    let huge_value = dispatch(mut iso, Request.new("POST", "/", std.text.repeat("x", 70000)), 0, kv_value_handler)
+    assert huge_value.response.status == 403
+}
+
+test "request framing is validated before the handler runs" {
+    let iso = Isolate.new("framing", Grants.all())
+    assert dispatch(mut iso, Request.new("FETCH", "/", ""), 0, ping_handler).response.status == 405
+    assert dispatch(mut iso, Request.new("GET", "no-slash", ""), 0, ping_handler).response.status == 400
+    assert dispatch(mut iso, Request.new("GET", "/a b", ""), 0, ping_handler).response.status == 400
+    let injected = Request.new("GET", "/", "")
+    injected.headers.insert("x-test", "a\r\nInjected: 1")
+    assert dispatch(mut iso, injected, 0, ping_handler).response.status == 400
+    assert !iso.is_warm()
+    let ok = dispatch(mut iso, Request.new("GET", "/", ""), 0, ping_handler)
+    assert ok.response.status == 200
+    assert ok.cold_start
+}
+
+test "invalid response framing is replaced with 502" {
+    let iso = Isolate.new("badresp", Grants.all())
+    assert dispatch(mut iso, Request.new("GET", "/", ""), 0, bad_header_handler).response.status == 502
+    assert dispatch(mut iso, Request.new("GET", "/", ""), 0, bad_status_handler).response.status == 502
+    assert !iso.is_warm()
+}
+
+test "handler 5xx rolls back kv writes and leaves the isolate cold" {
+    let grants = Grants.none().with(Capability.KvRead).with(Capability.KvWrite)
+    let iso = Isolate.new("tx", grants)
+    iso.with_scope(Scope.none().kv_prefix(""))
+    assert dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler).response.body == "1"
+    let failed = dispatch(mut iso, Request.new("POST", "/", ""), 0, fail_after_put_handler)
+    assert failed.response.status == 500
+    assert !iso.is_warm()
+    let next = dispatch(mut iso, Request.new("POST", "/", ""), 0, counter_handler)
+    assert next.cold_start
+    assert next.response.body == "2"
+}
+
+test "edge_handle never reflects the path, rejects bad utf8, signals truncation" {
+    let out = Vec.filled<u8>(64, 32)
+    let needed = edge_handle(std.bytes.of_str("/<script>alert(1)</script>"), mut out)
+    assert needed <= 64
+    let text = std.text.from_utf8_slice(out[..needed]) ?? ""
+    assert text == "200:hello from edge"
+    assert !text.contains("script")
+    let small = Vec.filled<u8>(4, 32)
+    let needed_small = edge_handle(std.bytes.of_str("/"), mut small)
+    assert needed_small > 4
+    let bad = Vec.new<u8>()
+    bad.push(255)
+    bad.push(254)
+    let out_bad = Vec.filled<u8>(64, 32)
+    let needed_bad = edge_handle(bad, mut out_bad)
+    let text_bad = std.text.from_utf8_slice(out_bad[..needed_bad]) ?? ""
+    assert text_bad == "400:bad request"
 }
