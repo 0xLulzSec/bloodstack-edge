@@ -2,8 +2,10 @@
 
 Edge isolates for Blood: a per-request handler model with capability
 grants, resource budgets, and cold/warm isolate lifecycle, designed
-to map onto freestanding wasm32 instances. Pure Blood, no
-dependencies.
+to map onto freestanding wasm32 instances. The Blood package is pure
+Blood with no dependencies; `sandbox/` is the real enforcement host
+(Linux namespaces + seccomp + rlimits, Python stdlib only) that runs
+each tenant handler in a fresh isolated worker process.
 
 ## Model
 
@@ -82,9 +84,56 @@ a handler write: dispatch sweeps expired entries before
 snapshotting and before committing, and rollback never
 resurrects them. Full model in [DESIGN.md](DESIGN.md).
 
+## Real isolate sandbox (`sandbox/`)
+
+The Blood model above is policy; `sandbox/edge_sandbox.py` is
+enforcement. Every dispatch runs the tenant handler (Python source
+defining `handle(req, caps)`) in a **fresh worker process**:
+
+- user/mount/network/pid/ipc/uts namespaces, `pivot_root` into a
+  tmpfs root with only a read-only `/usr`, the sandbox code read-only
+  at `/edge`, explicit read-only capability binds under `/cap/<name>`,
+  capped tmpfs `/tmp` + `/work`, and `/dev/{null,zero,full,urandom,
+  random}` — no `/proc`, no `/etc`, no host path;
+- empty network namespace **and** a seccomp filter denying raw
+  sockets, mount/pivot/unshare/setns, ptrace, bpf, keyctl, io_uring
+  and module loading; all capabilities dropped, `no_new_privs`,
+  cleared environment (no secrets in env/argv);
+- rlimits (address space, CPU, file size, open files, stack,
+  core=0, process count) plus a host wall-clock deadline and output
+  caps — on overrun the host SIGKILLs the process group and the pid
+  namespace tears down every descendant. A cooperative fuel counter
+  is the inner layer; the kill is the boundary;
+- capabilities are explicit and host-mediated: the worker receives
+  only the KV snapshot under the granted read prefix and only granted
+  secret values; mutations are re-validated host-side and committed
+  only on a non-5xx in-limits response; `caps.fetch(url)` is a host
+  intent (grant + exact host allowlist + https/443 + non-private
+  literal, operator-supplied fetcher — no built-in network fetch);
+  filesystem access exists only as operator-configured read-only
+  binds. Secret values are redacted from body/headers/logs and
+  recognisable transforms refuse with 502, mirroring the Blood model;
+- **fail closed**: if namespaces/mounts/seccomp are unavailable the
+  handler does not run (503). There is no unsandboxed fallback.
+
+`SandboxPolicy` in `sandbox.blood` mirrors the host limits so Blood
+and Python hosts validate the same bounds. Residuals are stated in
+DESIGN.md (no cgroup aggregate memory cap, uid 0 inside the user
+namespace with zero capabilities, granted-secret exfiltration by
+arbitrary encoding).
+
+```python
+from edge_sandbox import TenantSandbox
+sandbox = TenantSandbox("tenant-a", grants={"kv_read", "kv_write"},
+                        kv_read_prefix="tenant-a",
+                        kv_write_prefix="tenant-a")
+out = sandbox.dispatch(handler_source, {"method": "GET", "path": "/"})
+# out.status / out.body / out.committed / out.killed_reason
+```
+
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.1.1), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_edge", source: .Path { path: "../bloodstack-edge" }, caps: [], allow_ffi: true }
@@ -98,7 +147,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-edge"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -172,8 +221,16 @@ are marked for re-measurement before quoting.
 ## Run
 
 ```sh
-blood test --release   # 36 tests: grants, scope, CAS/TTL/increment,
-                       # deadline 504, framing, isolation, eviction
+blood test --release   # 38 tests: grants, scope, CAS/TTL/increment,
+                       # deadline 504, framing, isolation, eviction,
+                       # sandbox policy bounds
+python3 -m unittest discover -s sandbox -v
+                       # 19 tests: real escape attempts (outside-file
+                       # read, network/DNS, mount/namespace escape,
+                       # infinite loop, memory/output/fork bombs)
+                       # against the namespace sandbox; skips with a
+                       # printed reason only where the host cannot
+                       # create user namespaces
 cd examples && blood run --release   # counter, CAS+TTL session,
                                      # frame, cold vs warm timing
 ```

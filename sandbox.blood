@@ -1,0 +1,91 @@
+namespace bloodstack_edge
+
+// Real-isolate policy: the Blood-side mirror of the enforcement host
+// in sandbox/edge_sandbox.py.  The host runs every dispatch in a fresh
+// worker process (user/mount/network/pid/ipc/uts namespaces,
+// pivot_root into a tmpfs root with only a read-only /usr, explicit
+// read-only capability binds under /cap, capped /tmp and /work, no
+// /proc; seccomp denying raw sockets and namespace/mount escape; all
+// capabilities dropped; rlimits; host wall-clock kill of the process
+// group).  This file owns the policy numbers so a Blood host and the
+// Python host validate the same bounds: a limit outside them is a
+// host misconfiguration and must refuse, never silently widen or
+// disable the sandbox.  If the host cannot create the sandbox, the
+// handler does not run at all -- there is no unsandboxed fallback.
+
+/// Hard ceilings for one sandboxed dispatch, mirroring
+/// `SandboxLimits` in sandbox/edge_sandbox.py.
+@derive(Copy, Eq)
+pub struct SandboxPolicy {
+    pub wall_ms: u64
+    pub cpu_ms: u64
+    pub memory_bytes: u64
+    pub fuel: u64
+    pub max_processes: u64
+    pub max_output_bytes: u64
+    pub scratch_bytes: u64
+}
+
+pub fn SandboxPolicy.default() -> SandboxPolicy {
+    SandboxPolicy {
+        wall_ms: 2000,
+        cpu_ms: 2000,
+        memory_bytes: 268435456,
+        fuel: 5000000,
+        max_processes: 8,
+        max_output_bytes: 1048576,
+        scratch_bytes: 8388608,
+    }
+}
+
+/// True only when every ceiling is inside the range the enforcement
+/// host accepts.  Zero never means "unlimited" here.
+pub fn SandboxPolicy.validate(p: SandboxPolicy) -> bool {
+    if p.wall_ms < 50 || p.wall_ms > 30000 { return false }
+    if p.cpu_ms < 50 || p.cpu_ms > 30000 { return false }
+    if p.memory_bytes < 33554432 || p.memory_bytes > 2147483648 { return false }
+    if p.fuel < 1000 || p.fuel > 500000000 { return false }
+    if p.max_processes < 1 || p.max_processes > 64 { return false }
+    if p.max_output_bytes < 4096 || p.max_output_bytes > 16777216 { return false }
+    if p.scratch_bytes < 1048576 || p.scratch_bytes > 268435456 { return false }
+    true
+}
+
+/// Tenant names become namespace/hostname labels and KV scope
+/// segments: 1-64 chars, alphanumeric first, then alphanumeric,
+/// dot, underscore, or dash.  Traversal shapes refuse.
+pub fn sandbox_tenant_valid(name: str) -> bool {
+    let n = name.len()
+    if n < 1 || n > 64 { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if i == 0 {
+            if !alnum { return false }
+        } else if !alnum && b != 46 && b != 95 && b != 45 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// An explicit filesystem capability grant is a single host path the
+/// operator chose to bind read-only under /cap/<name>.  System roots
+/// refuse even when named explicitly: granting /etc or /proc would
+/// hand the handler the host, which is the thing the sandbox exists
+/// to prevent.  The host additionally realpath-resolves the grant and
+/// refuses duplicates; this is the policy-level shape check.
+pub fn sandbox_fs_grant_valid(path: str) -> bool {
+    if path.len() < 2 { return false }
+    if !path.starts_with("/") { return false }
+    if path.contains("..") || path.contains("\\") { return false }
+    for denied in ["/", "/etc", "/proc", "/sys", "/dev", "/root", "/home", "/data", "/usr", "/var", "/tmp"] {
+        if path == denied { return false }
+    }
+    for root in ["/etc/", "/proc/", "/sys/", "/dev/"] {
+        if path.starts_with(root) { return false }
+    }
+    true
+}

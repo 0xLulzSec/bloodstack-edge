@@ -1052,3 +1052,67 @@ test "EDGE-06 log cap counts escaped line, path traversal forms refused, clock d
     assert !late.committed
     assert dispatch(mut iso4, Request.new("POST", "/", ""), 0, counter_handler).response.body == "2"
 }
+
+test "EDGE-07 sandbox policy bounds refuse zero and unbounded ceilings" {
+    let ok = SandboxPolicy.default()
+    assert ok.validate()
+    assert ok.wall_ms == 2000
+    assert ok.max_processes == 8
+    // Zero never means unlimited; oversized ceilings refuse too.
+    let zero_wall = SandboxPolicy.default()
+    zero_wall.wall_ms = 0
+    assert !zero_wall.validate()
+    let huge_wall = SandboxPolicy.default()
+    huge_wall.wall_ms = 30001
+    assert !huge_wall.validate()
+    let tiny_mem = SandboxPolicy.default()
+    tiny_mem.memory_bytes = 1024
+    assert !tiny_mem.validate()
+    let huge_mem = SandboxPolicy.default()
+    huge_mem.memory_bytes = 2147483649
+    assert !huge_mem.validate()
+    let zero_fuel = SandboxPolicy.default()
+    zero_fuel.fuel = 0
+    assert !zero_fuel.validate()
+    let many_procs = SandboxPolicy.default()
+    many_procs.max_processes = 65
+    assert !many_procs.validate()
+    let no_procs = SandboxPolicy.default()
+    no_procs.max_processes = 0
+    assert !no_procs.validate()
+    let tiny_scratch = SandboxPolicy.default()
+    tiny_scratch.scratch_bytes = 512
+    assert !tiny_scratch.validate()
+    // Boundary values pass.
+    let edge = SandboxPolicy.default()
+    edge.wall_ms = 50
+    edge.cpu_ms = 30000
+    edge.memory_bytes = 33554432
+    edge.fuel = 1000
+    edge.max_processes = 64
+    assert edge.validate()
+}
+
+test "EDGE-08 sandbox tenant names and fs grants refuse traversal and system roots" {
+    assert sandbox_tenant_valid("tenant-a")
+    assert sandbox_tenant_valid("a")
+    assert sandbox_tenant_valid("Tenant_1.x-y")
+    assert !sandbox_tenant_valid("")
+    assert !sandbox_tenant_valid("../escape")
+    assert !sandbox_tenant_valid("-leading-dash")
+    assert !sandbox_tenant_valid("has space")
+    assert !sandbox_tenant_valid("slash/name")
+    assert !sandbox_tenant_valid("back\\slash")
+    assert sandbox_fs_grant_valid("/srv/tenants/a/config.json")
+    assert sandbox_fs_grant_valid("/tmp/granted.txt")
+    assert !sandbox_fs_grant_valid("/")
+    assert !sandbox_fs_grant_valid("/etc")
+    assert !sandbox_fs_grant_valid("/etc/passwd")
+    assert !sandbox_fs_grant_valid("/proc/self/environ")
+    assert !sandbox_fs_grant_valid("/sys/kernel/hostname")
+    assert !sandbox_fs_grant_valid("/dev/null")
+    assert !sandbox_fs_grant_valid("/home")
+    assert !sandbox_fs_grant_valid("relative/path")
+    assert !sandbox_fs_grant_valid("/srv/../etc/passwd")
+    assert !sandbox_fs_grant_valid("/srv\\windows")
+}

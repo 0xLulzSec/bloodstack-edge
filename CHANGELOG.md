@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- Real isolate sandbox (`sandbox/edge_sandbox.py`, Python stdlib +
+  `unshare`): every dispatch runs the tenant handler in a fresh
+  worker process — user/mount/network/pid/ipc/uts namespaces,
+  pivot_root into a tmpfs root (read-only `/usr`, sandbox code at
+  `/edge`, explicit read-only capability binds under `/cap`, capped
+  `/tmp` + `/work`, no `/proc`), empty network namespace plus seccomp
+  denying raw sockets and mount/namespace/ptrace/bpf/keyctl/io_uring
+  escape, all capabilities dropped, `no_new_privs`, cleared
+  environment, rlimits (memory/CPU/file/open-files/stack/processes),
+  host wall-clock + output caps with process-group SIGKILL and
+  pid-namespace teardown, cooperative fuel counter. Capabilities are
+  explicit and host-mediated (KV snapshot/mutation re-validation with
+  commit/rollback, granted secrets only with redaction + transform
+  refusal, fetch as a host intent with grant/allowlist/https gate and
+  operator-supplied fetcher, filesystem only as read-only binds).
+  Fail closed: no sandbox, no execution (503), never an unsandboxed
+  fallback. 19 adversarial tests prove outside-file read, network/DNS
+  egress, mount/namespace escape, infinite-loop, memory, output, and
+  fork bombs fail; `SandboxPolicy` in `sandbox.blood` mirrors the
+  host limit bounds (+2 Blood tests, 38 total). Residuals (no cgroup
+  aggregate memory cap, uid 0 in user namespace with zero
+  capabilities, granted-secret arbitrary-encoding exfiltration) are
+  documented in DESIGN.md/SECURITY.md.
+- Integrated main v0.1.1 (package/examples version, workspace
+  toolchain and CI installer moved to Blood 0.0.29 with main's
+  checksum) while keeping the hardening CI pins (checkout by 40-char
+  SHA, ubuntu-24.04); CI also runs the sandbox escape tests.
+
 - Audit hardening (2026-12-31, tickets EDGE-01..06 + Rumi
   cross-check): secret redaction now fails closed on
   recognisable transforms (any casing, reversed, rot13, hex,

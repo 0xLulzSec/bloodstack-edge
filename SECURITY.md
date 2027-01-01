@@ -7,7 +7,7 @@ This package follows the
 Where this file is stricter, this file wins for this package.
 
 Blood is early pre-alpha, and this package inherits that reality.
-Nothing here is audited or certified. It is a per-request isolate policy and budget model, not proof of isolation: the host must actually enforce the grants, scopes, budgets, and deadlines it declares, and host-held secrets must never reach a handler beyond a gated `secret_get`. Deny-all by default is the intended posture; a grant you widen is your deployment's decision.
+Nothing here is audited or certified. The Blood package is a per-request isolate policy and budget model; `sandbox/edge_sandbox.py` is a real Linux enforcement host for it (fresh worker process per dispatch, user/mount/network/pid/ipc/uts namespaces, pivot_root, seccomp, capability drop, rlimits, host wall-clock kill, fail-closed with no unsandboxed fallback). That is enforcement, not proof: it has not been audited, and a deployment that does not use it must still enforce the grants, scopes, budgets, and deadlines itself. Host-held secrets must never reach a handler beyond a gated `secret_get` / granted `caps.secret`. Deny-all by default is the intended posture; a grant you widen is your deployment's decision.
 Do not treat a green test or lint result from this package as a
 security audit of your own code.
 
@@ -72,8 +72,9 @@ Targets for an independently maintained project, not an SLA:
 
 - Capabilities (`caps`): none (`caps: []`)
 - FFI / native bridges: declared FFI symbols only: `edge_*` (see `package.blood`)
-- Dependencies: none (`deps: []`)
-- External services / data leaving the machine: none of its own — fetch, KV, and secret access happen only through host gated calls the caller implements
+- Dependencies: none (`deps: []`); the sandbox host is Python stdlib only and shells out to `unshare` (util-linux)
+- External services / data leaving the machine: none of its own — fetch, KV, and secret access happen only through host gated calls the caller implements; the sandbox worker has no network namespace route and raw socket syscalls are seccomp-denied, fetch is host-mediated through an operator-supplied fetcher
+- Sandbox residuals: no cgroup delegation is assumed, so memory is capped per process, not in aggregate across forked children (process-tree count and wall-clock kill bound them); the worker uid is 0 inside its user namespace (one uid can be mapped without `newuidmap`) but with zero capabilities, `no_new_privs`, and mount/namespace syscalls seccomp-denied; the sandbox code directory is readable at `/edge` (it contains no secrets); fuel is cooperative (a handler can disable tracing) and the wall/CPU kill is the real bound
 
 Anything beyond this declared surface is a defect; report it as above.
 

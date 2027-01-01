@@ -1,9 +1,10 @@
 # Design: edge isolates on Blood
 
-Research notes and the honest shape of this prototype, based on the
-local Blood 0.0.28 source and toolchain (`blood guide ffi`,
+Research notes and the honest shape of this package, based on the
+local Blood source and toolchain (`blood guide ffi`,
 `bench/wasm/README.md` in the Blood tree) plus measurements taken
-while building this package.
+while building it. The Blood code is the policy model;
+`sandbox/edge_sandbox.py` is a real Linux enforcement host (below).
 
 ## What Blood already provides
 
@@ -36,10 +37,11 @@ while building this package.
 
 ## What Blood does not provide (yet)
 
-- **No isolate runtime.** There is no scheduler, tenant registry,
-  routing, or eviction policy in Blood itself. This package models
-  that layer in pure Blood (`Isolate`, `dispatch`, `evict`); a real
-  deployment still needs a host process (any wasm runtime) owning
+- **No isolate runtime in Blood itself.** There is no scheduler,
+  tenant registry, routing, or eviction policy in the language. This
+  package models that layer in pure Blood (`Isolate`, `dispatch`,
+  `evict`) and ships one real host for it (`sandbox/`, next section);
+  a wasm deployment still needs its own host process owning
   instances, timers, and sockets.
 - **No snapshot/restore.** Cold start means compile (or load a
   cached compiled module) plus instantiate plus first call. There
@@ -236,7 +238,98 @@ module is compiled — but a production host must still budget for
 module cache misses, import wiring per tenant, and request I/O,
 none of which this prototype measures.
 
-## Path to a real host
+## Real sandbox host (`sandbox/edge_sandbox.py`)
+
+The enforcement host runs **every dispatch in a fresh worker
+process** — there is no warm worker to leak state through, at the
+cost of process startup per request (measured dispatch is dominated
+by Python + namespace setup, milliseconds, not the microseconds of
+the in-process model; a warm-pool variant would need its own
+state-reset proof and is not claimed here). Layers, each of which
+must hold on its own:
+
+1. **Namespaces + pivot_root.** `unshare --user --map-root-user
+   --mount --net --pid --ipc --uts --fork --kill-child`, then a
+   trusted launcher makes `/` private, builds a tmpfs root (read-only
+   bind of `/usr`, sandbox code read-only at `/edge`, explicit
+   read-only capability binds under `/cap/<name>`, capped tmpfs
+   `/tmp` and `/work`, `/dev/{null,zero,full,urandom,random}`),
+   pivots into it, detaches the old root, and remounts `/` and `/dev`
+   read-only (the handler is uid 0 in its user namespace, so
+   owner-write would otherwise allow creating `/pwned`). No `/proc`,
+   `/etc`, or host path exists inside.
+2. **Network: none, twice.** The network namespace has only a down
+   loopback and no routes; the seccomp filter additionally denies
+   `socket`/`connect`/`bind`/`listen`/`accept*`/`send*`/`recv*`/
+   `socketpair`, so raw network fails even if namespace setup were
+   bypassed. Fetch is a host intent: grant + exact host allowlist +
+   https/443 + no userinfo + non-private literal (including
+   obfuscated numeric spellings), then an operator-supplied fetcher
+   runs host-side and the handler re-runs fresh with the result.
+   There is deliberately **no built-in network fetcher** — DNS
+   resolution, private-answer rejection, and address pinning
+   (anti-rebinding) belong to the fetcher the operator injects.
+3. **Seccomp + capability drop.** Deny-list filter (x86_64 and
+   aarch64/asm-generic numbers; unknown arch refuses to run):
+   mount/umount/pivot/unshare/setns/chroot, ptrace/process_vm_*,
+   bpf/perf_event_open, keyctl/add_key/request_key, io_uring,
+   module loading, reboot/swap/acct/time-setting, mknod, personality,
+   set*id/capset/prctl, open_by_handle_at, fanotify, the new mount
+   API, userfaultfd. Foreign/compat-arch syscalls return EPERM.
+   Bounding set dropped, capset cleared (effective caps verified 0
+   in tests), `no_new_privs`, dumpable=0, cleared environment.
+4. **Resource ceilings + kill.** rlimits: address space, CPU, file
+   size, open files, stack, core=0, and NPROC as (host-uid task
+   baseline + budget) because RLIMIT_NPROC is per real uid — plus a
+   host-side process-tree count poll, since the baseline can be
+   inflated by unrelated host processes. Host wall-clock deadline
+   and stdout/stderr/protocol output caps: overrun SIGKILLs the
+   process group; pid-namespace teardown kills descendants that
+   called `setsid`. A cooperative fuel counter (handler line/call
+   events) is the inner layer only — a handler can disable tracing,
+   so fuel is never the boundary.
+5. **Capability mediation + redaction.** The worker receives only
+   the KV snapshot under the granted read prefix and only granted
+   secret values (ungranted secrets never enter the worker; nothing
+   secret is in env/argv/filesystem). KV mutations are re-validated
+   host-side (grant, segment-boundary prefix, key shape, size/entry
+   caps) and committed only on a non-5xx in-limits in-deadline
+   response. Verbatim secrets are redacted from body/headers/logs;
+   recognisable transforms (casing, reversed, rot13, hex, percent,
+   base64 incl. alignment-shifted, 8-byte fragments, separator drip)
+   refuse the response with 502 / drop the log line — the same
+   defense-in-depth limit as the Blood model.
+6. **Fail closed.** Any launcher failure (no unprivileged user
+   namespaces, mount/seccomp refusal, missing `unshare`) returns 503
+   `sandbox_unavailable` and the handler never runs. There is no
+   unsandboxed fallback path.
+
+Proven by `sandbox/test_edge_sandbox.py` (19 tests, handler given
+full Python — `os`/`socket`/`ctypes`/`subprocess`): outside-file
+read, network egress + DNS + bind, mount/unshare/pivot/chroot/
+ptrace/prctl/capset escape, write outside capped scratch, explicit
+read-only fs capability, infinite loop (wall kill), CPU burn in a
+`setsid` child, memory bomb, fuel exhaustion, output bomb, fork
+bomb, KV grant/prefix/commit/rollback, no-grant denial, secret
+redaction + transform refusal, fetch mediation gate, tenant
+isolation + fresh-worker state, handler-error/invalid-response
+handling, and fail-closed when `unshare` is missing.
+
+### Residuals (honest)
+
+| Residual | Why | Mitigation in place |
+|---|---|---|
+| No aggregate memory cap across forked children | No cgroup delegation assumed (not writable on the test host); RLIMIT_AS is per process | Process-tree count cap + wall kill + per-process AS; a fork+touch bomb is bounded by count × AS until the deadline |
+| Worker uid is 0 inside its user namespace | Only one uid maps without `newuidmap`/subuid helper | Zero capabilities (bounding set dropped), `no_new_privs`, read-only root, seccomp-denied mount/namespace syscalls |
+| Fuel is cooperative | Handler can `sys.settrace(None)` | Wall-clock + CPU rlimit kill is the boundary; fuel only shortens well-behaved overruns |
+| Granted-secret exfiltration by arbitrary encoding | Redaction catches verbatim + recognisable transforms only | Grant `secret` only to handlers trusted with the value; prefer host-side secret use |
+| Fetch DNS rebinding | No built-in fetcher; injected fetcher resolves | Gate rejects private literals/obfuscated spellings; fetcher must reject private answers and pin the address |
+| Sandbox code readable at `/edge`; `/usr` readable | Worker needs its bootstrap + interpreter | Contains no secrets; both read-only, nosuid/nodev (`/edge` also noexec) |
+| Cold process per dispatch | Fresh worker is the isolation proof | No warm-state leak; measured ~72 ms/dispatch on the test host (launcher + worker Python startup), not isolate microseconds |
+| Kernel / Python / util-linux vulnerabilities | Host TCB | Nothing here is audited; keep the host patched, run one tenant per host for stronger separation |
+| CI runners without user namespaces | Some runners restrict unprivileged userns | Tests skip with printed reason there (fail-closed still asserted); they must pass on any host that runs tenant handlers |
+
+## Path to a wasm host
 
 1. Compile each tenant handler once; cache the compiled module.
 2. Instantiate per tenant on first request (cold), reuse while
